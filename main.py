@@ -788,7 +788,7 @@ class TTSLengthGate(Star):
             emo_judge_provider=_as_str(c.get("minimax_emotion_judge_provider"), ""),
             disgust_min=_as_float(c.get("disgusted_min_probability"), 0.8, lo=0.5, hi=0.99),
             disgust_words=_as_list(c.get("disgusted_keywords")) or _DEFAULT_DISGUST_WORDS,
-            strip_tags=minimax_enabled and _as_bool(c.get("strip_tags_in_text"), True),
+            strip_tags=_as_bool(c.get("strip_tags_in_text"), True),
             emo_prompt_enable=minimax_enabled and _as_bool(c.get("emotion_prompt_enable"), False),
             emo_prompt=_as_str(c.get("emotion_prompt"), _DEFAULT_EMOTION_PROMPT),
             minimax_only=minimax_enabled and _as_bool(c.get("minimax_only"), True),
@@ -1183,6 +1183,12 @@ class TTSLengthGate(Star):
                     emotion = await self._judge_emotion(event, plan.spoken, cfg)
             else:
                 emotion = ""
+        else:
+            # 总开关关闭：不做 MiniMax 情绪识别，但标签清理由独立开关控制，
+            # 免得其他 TTS 把 (laughs)、<#0.5#> 这类标签念出来。
+            cleaned = _strip_voice_tags(plan.spoken)
+            if cleaned and _SPEAKABLE.search(cleaned):
+                plan.spoken = cleaned
 
         key = _NON_WORD.sub("", plan.spoken).lower()
         voiced = self._voiced_texts(event) if cfg.dedupe != "off" and key else None

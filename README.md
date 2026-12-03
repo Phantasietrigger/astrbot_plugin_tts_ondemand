@@ -68,7 +68,7 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 | `on_demand_decision_threshold` | `0.6` | 判断为“要语音”的概率阈值 |
 | `on_demand_soft_cues` | 见默认值 | 出现这些词才值得调用判断模型，省 Token |
 | `skip_platforms` | `[]` | 跳过的平台，例如填 `webchat` |
-| `minimax_enabled` | `true` | MiniMax 总开关。关闭后停用 MiniMax 合成、情绪识别、情绪提示词和语音标签清理，并忽略 `minimax_only`。当前会话配置 MiniMax 时发文字，配置其他 TTS 时仍可按规则转语音 |
+| `minimax_enabled` | `true` | MiniMax 总开关。关闭后停用 MiniMax 合成、情绪识别、情绪提示词，并忽略 `minimax_only`；当前会话配置 MiniMax 时发文字，配置其他 TTS 时仍可按规则转语音。语音标签清理由独立开关控制 |
 | `minimax_only` | `true` | 只允许 MiniMax 出声 |
 | `minimax_emotion` | `true` | 按情绪设置语气 |
 | `minimax_emotion_default` | 空 | 没识别到情绪时的固定情绪 |
