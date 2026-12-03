@@ -1,6 +1,6 @@
 # TTS 按需语音（astrbot_plugin_tts_ondemand）
 
-给 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 用的 TTS 智能分流插件：**短句偶尔开口说，长文发文字；用户点名要语音时一定转语音**。默认配合 **MiniMax T2A** 使用，支持按情绪调整语气，并能把正文里的语音标签在发文字时自动清掉。
+给 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 用的 TTS 智能分流插件：**短句按概率转语音，长文发文字；用户点名要语音时可跳过概率**。默认配合 **MiniMax T2A** 使用，支持按情绪调整语气，并能把正文里的语音标签在发文字时自动清掉。
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **长短分流**：按“清洗后的文本”判断字数，超过上限直接发文字，不调用 TTS。
 - **概率触发**：普通短句按设定概率转语音。
-- **按需语音（强制）**：用户用自然语言要求语音时，本轮跳过字数与概率限制，直接转语音。
+- **按需语音（强制）**：用户用自然语言要求语音时，本轮跳过普通字数上限和概率，仍受按需字数上限约束；合成失败时保留文字。
   - 第一层：本地正则，0 Token、0 延迟；
   - 第二层：正则没命中时，调用 AstrBot 的**判断模型（Decision Provider）**兜底，能听懂“你能开口哄哄我吗”这类委婉说法；
   - 同一轮只判断一次，结果缓存在事件上，不重复消耗。
@@ -24,7 +24,7 @@
 
 ## 环境要求
 
-- AstrBot `>= 4.20`
+- AstrBot `>= 4.29.4`
 - 一个可用的 **MiniMax TTS** Provider（`minimax_tts_api`）
 - 如果要“按需语音”的自然语言兜底：在 AstrBot 里配置任意 **判断模型 / Decision Provider**（可选）
 
@@ -59,9 +59,9 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 | 配置项 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 插件总开关 |
-| `max_chars` | `50` | 普通语音的字数上限，超过发文字；`0` = 不限 |
+| `max_chars` | `80` | 普通语音的字数上限，超过发文字；`0` = 不限 |
 | `min_chars` | `1` | 太短不转语音 |
-| `trigger_probability` | `0.2` | 普通短句转语音的概率 |
+| `trigger_probability` | `1.0` | 普通短句转语音的概率 |
 | `on_demand` | `true` | 用户点名要语音时强制转 |
 | `on_demand_max_chars` | `200` | 强制语音的字数兜底，防止合成超长音频 |
 | `on_demand_use_decision` | `true` | 正则没命中时用判断模型兜底 |
@@ -81,6 +81,8 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 | `voice_memory` | `true` | 记录语音内容 |
 | `keep_text` | `false` | 转语音时是否同时保留文字 |
 
+`trigger_probability` 默认 `1.0`（所有符合条件的普通短句都尝试转语音）；想偶尔听到，可以设为 `0.2`。
+
 其余过滤项（链接、代码块、@、Emoji、Markdown）沿用原有配置，可按需开关。
 
 ---
@@ -91,10 +93,9 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 收到回复
   ├─ 是否跳过平台？ → 是：只清理文字标签，结束
   ├─ 清洗文本（去链接/代码/Emoji/Markdown）
-  ├─ 字数 ≤ max_chars？ → 否：发文字（清理标签）
-  ├─ 本轮被点名要语音？ → 是：跳过概率，直接合成
-  ├─ 概率命中？ → 否：发文字（清理标签）
+  ├─ 字数是否符合当前模式的上限？ → 否：发文字（清理标签）
   ├─ 识别情绪（标记 / 关键词 / 可选判断模型）
+  ├─ 普通回复按概率抽取，按需语音跳过抽取
   └─ 调用 MiniMax 合成 → 发送语音
 ```
 
@@ -102,7 +103,7 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 
 ## MiniMax 情绪说明
 
-`speech-2.8-hd / speech-2.8-turbo` 支持 `happy / sad / angry / fearful / disgusted / surprised / calm / fluent` 等情绪；`whisper`、`fluent` 在 2.8 上会自动降级为 `calm`。
+`speech-2.8-hd / speech-2.8-turbo` 支持 `happy / sad / angry / fearful / disgusted / surprised / calm` 等情绪；`whisper`、`fluent` 在 2.8 上会自动降级为 `calm`。
 
 正文里也可以直接写 `(laughs)`、`(sighs)`、`(gasps)`、`<#0.5#>` 等标签；转语音时会保留，发文字时会被清理。
 

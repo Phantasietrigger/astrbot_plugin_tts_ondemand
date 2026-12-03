@@ -31,7 +31,6 @@ _URL = re.compile(
     re.IGNORECASE,
 )
 _URL_HEAD = re.compile(r"^(?:https?://|ftp://|www\.)", re.IGNORECASE)
-_MD_MARK = re.compile(r"[*`~#>]+")
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]+")
 _SPACES = re.compile(r"\s+")
 _SPEAKABLE = re.compile(r"\w")  # 至少有一个字母/数字/汉字，否则没东西可读
@@ -202,6 +201,8 @@ _MM_SOUND_TAG = re.compile(
     re.IGNORECASE,
 )
 _MM_PAUSE_TAG = re.compile(r"<#\s*\d+(?:\.\d+)?\s*#>")
+# 优先匹配完整停顿标签，避免 Markdown 清理拆掉 # 和 >。
+_MD_MARK = re.compile(rf"({_MM_PAUSE_TAG.pattern})|[*`~#>]+")
 _CODE_SPAN_SPLIT = re.compile(r"(```.*?```|`[^`\n]+`)", re.DOTALL)
 # 判断“用户是不是在要语音”前，先看有没有这些宽松线索，命中才值得花一次判断模型。
 # 目的：把大模型判断从“每条消息”降到“少数可疑消息”，省时也省钱。
@@ -470,7 +471,7 @@ def _prepare(raw: str, cfg: Settings) -> tuple:
         text = _AT_TEXT.sub("", text)
 
     if cfg.cleanup_markdown:
-        text = _MD_MARK.sub("", text)
+        text = _MD_MARK.sub(lambda m: m.group(1) or "", text)
     if cfg.strip_emoji:
         text = _EMOJI.sub("", text)
 
