@@ -303,33 +303,11 @@
     ],
     "hint": "消息里出现任意一个词，才值得调用判断模型。词越少越省，但可能漏判。"
   },
-  "minimax_enabled": {
-    "description": "【MiniMax】总开关",
-    "type": "bool",
-    "default": true,
-    "hint": "关闭后，插件停用 MiniMax 合成、只允许 MiniMax 出声、情绪识别和情绪提示词。当前会话配置 MiniMax 时发文字，配置其他 TTS 时仍可按规则转语音。语音标签清理由【标签清理】开关单独控制，不受此开关影响。"
-  },
   "minimax_emotion": {
-    "description": "【MiniMax 情绪】按回复情绪设置语音语气",
+    "description": "【MiniMax】情绪合成开关",
     "type": "bool",
     "default": true,
-    "hint": "读取回复里的「（笑）」「[sad]」这类标记和关键词，转成 MiniMax 的 emotion 参数（标记本身不会念出来）。关掉则只去掉标记、不设置情绪。"
-  },
-  "minimax_emotion_default": {
-    "description": "【MiniMax 情绪】没识别到情绪时用什么",
-    "type": "string",
-    "default": "",
-    "options": [
-      "",
-      "happy",
-      "sad",
-      "angry",
-      "fearful",
-      "surprised",
-      "calm",
-      "disgusted"
-    ],
-    "hint": "留空 = 不设置（由模型自动）。想固定温柔一点可以选 calm。"
+    "hint": "开启：插件识别回复情绪，并把这轮的情绪传给 MiniMax；关闭：不注入情绪，交给 TTS 模型自己的情绪配置（如 auto）自动判断。"
   },
   "minimax_emotion_keywords": {
     "description": "【MiniMax 情绪】情绪关键词",
@@ -356,12 +334,6 @@
     "type": "string",
     "default": "",
     "hint": "留空时使用 AstrBot 当前的默认判断模型，一般保持留空即可。需要指定时，在「服务商」页面找到判断模型的 ID 填入。"
-  },
-  "minimax_only": {
-    "description": "【MiniMax】只允许 MiniMax 出声",
-    "type": "bool",
-    "default": true,
-    "hint": "当前会话的 TTS 不是 MiniMax 时，本轮保持文字、不调用其它引擎。想换回通用 TTS 时关掉。"
   },
   "disgusted_min_probability": {
     "description": "【MiniMax 情绪】disgusted（厌恶）的置信度门槛",

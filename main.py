@@ -399,10 +399,8 @@ class Settings:
     od_decision_threshold: float
     od_decision_provider: str
     od_soft_cues: tuple
-    # MiniMax
-    minimax_enabled: bool
+    # MiniMax 情绪合成
     emo_enable: bool
-    emo_default: str
     emo_keywords: tuple
     emo_judge: bool
     emo_judge_provider: str
@@ -411,7 +409,6 @@ class Settings:
     strip_tags: bool
     emo_prompt_enable: bool
     emo_prompt: str
-    minimax_only: bool
 
 
 @dataclass
@@ -729,7 +726,6 @@ class TTSLengthGate(Star):
 
     def _settings(self) -> Settings:
         c = self.config
-        minimax_enabled = _as_bool(c.get("minimax_enabled"), True)
         keywords = c.get("recent_keywords")
         recent_mode = _as_str(c.get("recent_mode"), "keywords")
         od_patterns = _as_list(c.get("on_demand_patterns")) or _DEFAULT_OD_PATTERNS
@@ -780,18 +776,15 @@ class TTSLengthGate(Star):
                 if c.get("on_demand_soft_cues") is not None
                 else _DEFAULT_SOFT_CUES
             ),
-            minimax_enabled=minimax_enabled,
-            emo_enable=minimax_enabled and _as_bool(c.get("minimax_emotion"), True),
-            emo_default=_as_str(c.get("minimax_emotion_default"), ""),
+            emo_enable=_as_bool(c.get("minimax_emotion"), True),
             emo_keywords=_as_emo_pairs(c.get("minimax_emotion_keywords"), _DEFAULT_EMO_KEYWORDS),
             emo_judge=_as_bool(c.get("minimax_emotion_judge"), False),
             emo_judge_provider=_as_str(c.get("minimax_emotion_judge_provider"), ""),
             disgust_min=_as_float(c.get("disgusted_min_probability"), 0.8, lo=0.5, hi=0.99),
             disgust_words=_as_list(c.get("disgusted_keywords")) or _DEFAULT_DISGUST_WORDS,
             strip_tags=_as_bool(c.get("strip_tags_in_text"), True),
-            emo_prompt_enable=minimax_enabled and _as_bool(c.get("emotion_prompt_enable"), False),
+            emo_prompt_enable=_as_bool(c.get("emotion_prompt_enable"), False),
             emo_prompt=_as_str(c.get("emotion_prompt"), _DEFAULT_EMOTION_PROMPT),
-            minimax_only=minimax_enabled and _as_bool(c.get("minimax_only"), True),
         )
 
     # ---------- TTS 调用 ----------
@@ -906,7 +899,6 @@ class TTSLengthGate(Star):
         text: str,
         timeout: float,
         emotion: str = "",
-        cfg: "Settings | None" = None,
     ) -> "str | None":
         umo = event.unified_msg_origin
         try:
@@ -923,17 +915,9 @@ class TTSLengthGate(Star):
             return None
 
         ptype = self._provider_type(provider)
-        if cfg is not None and not cfg.minimax_enabled and ptype == "minimax_tts_api":
-            logger.debug("[tts_ondemand] MiniMax 总开关已关闭，保持文字")
-            return None
-        if cfg is not None and cfg.minimax_only and ptype != "minimax_tts_api":
-            logger.warning(
-                f"[tts_ondemand] 当前 TTS Provider 是 {ptype or '未知'}，不是 MiniMax；"
-                "按「只使用 MiniMax」设置，本轮保持文字。"
-            )
-            return None
 
-        # 有情绪 + 是 MiniMax：直连接口，把 emotion 传进去
+        # 有情绪 + 是 MiniMax：直连接口，把 emotion 传进去；
+        # 没情绪时走 TTS 模型自己的 emotion 配置（例如 auto）。
         if emotion and ptype == "minimax_tts_api":
             path = await self._minimax_direct(provider, text, emotion, timeout)
             if path:
@@ -1171,24 +1155,17 @@ class TTSLengthGate(Star):
         if getattr(result, _CLAIM_ATTR, False):
             return
 
-        # 情绪：先认回复里写明的「（笑）」这类标记和关键词；调用判断模型是可选功能
-        emotion = ""
-        if cfg.minimax_enabled:
-            emotion, spoken = _detect_emotion(plan.spoken, cfg)
-            if spoken and _SPEAKABLE.search(spoken):
-                plan.spoken = spoken  # 标记不念出来，去重按清理后的文本算
-            if cfg.emo_enable:
-                emotion = emotion or cfg.emo_default
-                if not emotion and cfg.emo_judge:
-                    emotion = await self._judge_emotion(event, plan.spoken, cfg)
-            else:
-                emotion = ""
+        # 情绪：先认回复里写明的「（笑）」这类标记和关键词。
+        # 开启「MiniMax 情绪合成」时，再用判断模型兜底并注入 emotion；
+        # 关闭时只去掉标记，交给 TTS 模型自己的 emotion 配置（如 auto）判断。
+        emotion, spoken = _detect_emotion(plan.spoken, cfg)
+        if spoken and _SPEAKABLE.search(spoken):
+            plan.spoken = spoken  # 标记不念出来，去重按清理后的文本算
+        if cfg.emo_enable:
+            if not emotion and cfg.emo_judge:
+                emotion = await self._judge_emotion(event, plan.spoken, cfg)
         else:
-            # 总开关关闭：不做 MiniMax 情绪识别，但标签清理由独立开关控制，
-            # 免得其他 TTS 把 (laughs)、<#0.5#> 这类标签念出来。
-            cleaned = _strip_voice_tags(plan.spoken)
-            if cleaned and _SPEAKABLE.search(cleaned):
-                plan.spoken = cleaned
+            emotion = ""
 
         key = _NON_WORD.sub("", plan.spoken).lower()
         voiced = self._voiced_texts(event) if cfg.dedupe != "off" and key else None
@@ -1213,7 +1190,7 @@ class TTSLengthGate(Star):
             if voiced is not None and key in voiced:
                 voiced.remove(key)
 
-        path = await self._synthesize(event, plan.spoken, cfg.tts_timeout, emotion, cfg)
+        path = await self._synthesize(event, plan.spoken, cfg.tts_timeout, emotion)
         if not path:
             _release()
             return

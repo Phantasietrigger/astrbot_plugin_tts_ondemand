@@ -16,7 +16,6 @@
 - **严格的 disgusted**：只有出现“恶心 / 想吐 / 反胃”等强反感词才允许触发厌恶语气；判断模型给出的 `disgusted` 置信度不足时会降级为 `angry`，避免把傲娇、吐槽读成嫌恶。
 - **标签清理**：转语音时保留 `(laughs)`、`(sighs)`、`<#0.5#>` 等标签给 MiniMax 发声；发文字时自动剥离，代码块和行内代码不受影响。
 - **情绪提示词开关**：可把一段“语气标签说明”自动追加到系统提示词末尾，不需要手改人设。
-- **只使用 MiniMax**：当前会话的 TTS 不是 MiniMax 时，本轮保持文字，不偷偷换引擎。
 - **语音记忆**：记录发过的语音内容，被引用时告诉大模型自己说过什么（可在配置中关闭）。
 - **平台跳过**：可把 `webchat` 等平台加入 `skip_platforms`，该平台完全不参与 TTS。
 
@@ -25,10 +24,10 @@
 ## 环境要求
 
 - AstrBot `>= 4.29.4`
-- 一个可用的 TTS Provider。默认使用 **MiniMax TTS**（`minimax_tts_api`），也可以关闭 MiniMax 总开关并为当前会话配置其他 TTS Provider
+- 一个可用的 TTS Provider。默认使用 **MiniMax TTS**（`minimax_tts_api`），也可以为当前会话配置其他 TTS Provider
 - 如果要“按需语音”的自然语言兜底：在 AstrBot 里配置任意 **判断模型 / Decision Provider**（可选）
 
-> 建议把 AstrBot 内置 TTS 的触发概率设为 `0`，统一交给本插件控制。MiniMax 总开关控制本插件发起的 TTS。
+> 建议把 AstrBot 内置 TTS 的触发概率设为 `0`，统一交给本插件控制。
 
 ---
 
@@ -66,14 +65,13 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 | `on_demand_max_chars` | `200` | 强制语音的字数兜底，防止合成超长音频 |
 | `on_demand_use_decision` | `true` | 正则没命中时用判断模型兜底 |
 | `on_demand_decision_threshold` | `0.6` | 判断为“要语音”的概率阈值 |
+| `on_demand_decision_provider` | 空 | 指定按需语音的判断模型；留空用默认判断模型 |
 | `on_demand_soft_cues` | 见默认值 | 出现这些词才值得调用判断模型，省 Token |
 | `skip_platforms` | `[]` | 跳过的平台，例如填 `webchat` |
-| `minimax_enabled` | `true` | MiniMax 总开关。关闭后停用 MiniMax 合成、情绪识别、情绪提示词，并忽略 `minimax_only`；当前会话配置 MiniMax 时发文字，配置其他 TTS 时仍可按规则转语音。语音标签清理由独立开关控制 |
-| `minimax_only` | `true` | 只允许 MiniMax 出声 |
-| `minimax_emotion` | `true` | 按情绪设置语气 |
-| `minimax_emotion_default` | 空 | 没识别到情绪时的固定情绪 |
+| `minimax_emotion` | `true` | MiniMax 情绪合成开关。开启：插件识别情绪并传给 MiniMax；关闭：交给 TTS 模型自己的情绪配置（如 auto）自动判断 |
 | `minimax_emotion_keywords` | 见默认值 | 格式 `情绪\|关键词,关键词` |
-| `minimax_emotion_judge` | `false` | 用判断模型挑情绪（多约 0.2 秒） |
+| `minimax_emotion_judge` | `false` | 关键词没命中时，用判断模型识别情绪 |
+| `minimax_emotion_judge_provider` | 空 | 指定情绪判断模型；留空用默认判断模型 |
 | `disgusted_min_probability` | `0.8` | disgusted 的置信度门槛，不够降级为 angry |
 | `disgusted_keywords` | 见默认值 | 允许触发厌恶的强反感词 |
 | `strip_tags_in_text` | `true` | 发文字时清理语音标签 |
@@ -95,9 +93,9 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
   ├─ 是否跳过平台？ → 是：只清理文字标签，结束
   ├─ 清洗文本（去链接/代码/Emoji/Markdown）
   ├─ 字数是否符合当前模式的上限？ → 否：发文字（清理标签）
-  ├─ MiniMax 总开关开启时，按配置处理情绪（标记 / 关键词 / 可选判断模型）
+  ├─ 情绪合成开关开启时识别情绪并注入；关闭时交给 TTS 模型自动判断
   ├─ 普通回复按概率抽取，按需语音跳过抽取
-  └─ 调用开关允许的当前 TTS Provider → 成功则发送语音
+  └─ 调用当前 TTS Provider → 成功则发送语音
 ```
 
 ---
