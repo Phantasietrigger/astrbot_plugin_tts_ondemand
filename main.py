@@ -1282,8 +1282,9 @@ class TTSLengthGate(Star):
                 pass
         try:
             call = decision.yes_no(
-                "用户这句话是在要求助手用语音、说话、念出来或唱歌的方式回复吗？"
-                "只是聊天里提到声音、语音，但并没有要求回复形式，就不算。",
+                "判断用户是否在要求助手以音频/说话/发声的形式回复（包括明确要语音、念/读出来、唱歌，"
+                "或用“开口/出声/说两句听听/骂我两句听听/叫一声听听”等表达想听到声音）。"
+                "以下不算：仅夸奖或闲聊提到声音、要求用文字/打字回复、或仅指定语言/语气但没有想听声音的意思。",
                 state={"user_message": text},
                 threshold=cfg.od_decision_threshold,
                 provider_id=cfg.od_decision_provider or None,

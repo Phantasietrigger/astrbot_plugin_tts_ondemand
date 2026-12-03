@@ -2,7 +2,7 @@ name: astrbot_plugin_tts_ondemand
 display_name: TTS 按需语音
 short_desc: 按需把回复转成 MiniMax 语音，支持情绪语气、标签清理和判断模型
 desc: 短句开口说，长文发文字。按回复长度和概率决定是否转语音；用户用自然语言要求语音时强制转语音，并接入 AstrBot 判断模型识别（省主模型 Token）。支持 MiniMax emotion 情绪参数、严格的 disgusted 判断、发文字自动剥离 (laughs)/(sighs)/<#0.5#> 等语音标签；可限定只用 MiniMax 出声；带语音记忆。情绪提示词可作为独立开关自动追加到系统提示词后面。
-version: 2.5.1
+version: 2.5.2
 author: Phantasietrigger
 repo: https://github.com/Phantasietrigger/astrbot_plugin_tts_ondemand
 tags:
