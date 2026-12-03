@@ -1,0 +1,131 @@
+--- a/main.py
++++ b/main.py
+@@ -399,7 +399,8 @@
+     od_decision_threshold: float
+     od_decision_provider: str
+     od_soft_cues: tuple
+-    # MiniMax 情绪
++    # MiniMax
++    minimax_enabled: bool
+     emo_enable: bool
+     emo_default: str
+     emo_keywords: tuple
+@@ -728,6 +729,7 @@
+ 
+     def _settings(self) -> Settings:
+         c = self.config
++        minimax_enabled = _as_bool(c.get("minimax_enabled"), True)
+         keywords = c.get("recent_keywords")
+         recent_mode = _as_str(c.get("recent_mode"), "keywords")
+         od_patterns = _as_list(c.get("on_demand_patterns")) or _DEFAULT_OD_PATTERNS
+@@ -778,17 +780,18 @@
+                 if c.get("on_demand_soft_cues") is not None
+                 else _DEFAULT_SOFT_CUES
+             ),
+-            emo_enable=_as_bool(c.get("minimax_emotion"), True),
++            minimax_enabled=minimax_enabled,
++            emo_enable=minimax_enabled and _as_bool(c.get("minimax_emotion"), True),
+             emo_default=_as_str(c.get("minimax_emotion_default"), ""),
+             emo_keywords=_as_emo_pairs(c.get("minimax_emotion_keywords"), _DEFAULT_EMO_KEYWORDS),
+             emo_judge=_as_bool(c.get("minimax_emotion_judge"), False),
+             emo_judge_provider=_as_str(c.get("minimax_emotion_judge_provider"), ""),
+             disgust_min=_as_float(c.get("disgusted_min_probability"), 0.8, lo=0.5, hi=0.99),
+             disgust_words=_as_list(c.get("disgusted_keywords")) or _DEFAULT_DISGUST_WORDS,
+-            strip_tags=_as_bool(c.get("strip_tags_in_text"), True),
+-            emo_prompt_enable=_as_bool(c.get("emotion_prompt_enable"), False),
++            strip_tags=minimax_enabled and _as_bool(c.get("strip_tags_in_text"), True),
++            emo_prompt_enable=minimax_enabled and _as_bool(c.get("emotion_prompt_enable"), False),
+             emo_prompt=_as_str(c.get("emotion_prompt"), _DEFAULT_EMOTION_PROMPT),
+-            minimax_only=_as_bool(c.get("minimax_only"), True),
++            minimax_only=minimax_enabled and _as_bool(c.get("minimax_only"), True),
+         )
+ 
+     # ---------- TTS 调用 ----------
+@@ -920,6 +923,9 @@
+             return None
+ 
+         ptype = self._provider_type(provider)
++        if cfg is not None and not cfg.minimax_enabled and ptype == "minimax_tts_api":
++            logger.debug("[tts_ondemand] MiniMax 总开关已关闭，保持文字")
++            return None
+         if cfg is not None and cfg.minimax_only and ptype != "minimax_tts_api":
+             logger.warning(
+                 f"[tts_ondemand] 当前 TTS Provider 是 {ptype or '未知'}，不是 MiniMax；"
+@@ -1166,16 +1172,17 @@
+             return
+ 
+         # 情绪：先认回复里写明的「（笑）」这类标记和关键词；调用判断模型是可选功能
+-        emotion, spoken = _detect_emotion(plan.spoken, cfg)
+-        if spoken and _SPEAKABLE.search(spoken):
+-            plan.spoken = spoken  # 标记不念出来，长度/去重都按清理后的文本算
+-        if cfg.emo_enable:
+-            if not emotion and cfg.emo_default:
+-                emotion = cfg.emo_default
+-            if not emotion and cfg.emo_judge:
+-                emotion = await self._judge_emotion(event, plan.spoken, cfg)
+-        else:
+-            emotion = ""
++        emotion = ""
++        if cfg.minimax_enabled:
++            emotion, spoken = _detect_emotion(plan.spoken, cfg)
++            if spoken and _SPEAKABLE.search(spoken):
++                plan.spoken = spoken  # 标记不念出来，去重按清理后的文本算
++            if cfg.emo_enable:
++                emotion = emotion or cfg.emo_default
++                if not emotion and cfg.emo_judge:
++                    emotion = await self._judge_emotion(event, plan.spoken, cfg)
++            else:
++                emotion = ""
+ 
+         key = _NON_WORD.sub("", plan.spoken).lower()
+         voiced = self._voiced_texts(event) if cfg.dedupe != "off" and key else None
+--- a/_conf_schema.json
++++ b/_conf_schema.json
+@@ -303,6 +303,12 @@
+     ],
+     "hint": "消息里出现任意一个词，才值得调用判断模型。词越少越省，但可能漏判。"
+   },
++  "minimax_enabled": {
++    "description": "【MiniMax】总开关",
++    "type": "bool",
++    "default": true,
++    "hint": "关闭后，插件停用 MiniMax 合成、只允许 MiniMax 出声、情绪识别、情绪提示词和语音标签清理。当前会话配置 MiniMax 时发文字，配置其他 TTS 时仍可按规则转语音。"
++  },
+   "minimax_emotion": {
+     "description": "【MiniMax 情绪】按回复情绪设置语音语气",
+     "type": "bool",
+--- a/README.md
++++ b/README.md
+@@ -25,10 +25,10 @@
+ ## 环境要求
+ 
+ - AstrBot `>= 4.29.4`
+-- 一个可用的 **MiniMax TTS** Provider（`minimax_tts_api`）
++- 一个可用的 TTS Provider。默认使用 **MiniMax TTS**（`minimax_tts_api`），也可以关闭 MiniMax 总开关并为当前会话配置其他 TTS Provider
+ - 如果要“按需语音”的自然语言兜底：在 AstrBot 里配置任意 **判断模型 / Decision Provider**（可选）
+ 
+-> 本插件不使用其他 TTS 引擎；建议把 AstrBot 内置 TTS 的触发概率设为 `0`，统一交给本插件控制。
++> 建议把 AstrBot 内置 TTS 的触发概率设为 `0`，统一交给本插件控制。MiniMax 总开关控制本插件发起的 TTS。
+ 
+ ---
+ 
+@@ -68,6 +68,7 @@
+ | `on_demand_decision_threshold` | `0.6` | 判断为“要语音”的概率阈值 |
+ | `on_demand_soft_cues` | 见默认值 | 出现这些词才值得调用判断模型，省 Token |
+ | `skip_platforms` | `[]` | 跳过的平台，例如填 `webchat` |
++| `minimax_enabled` | `true` | MiniMax 总开关。关闭后停用 MiniMax 合成、情绪识别、情绪提示词和语音标签清理，并忽略 `minimax_only`。当前会话配置 MiniMax 时发文字，配置其他 TTS 时仍可按规则转语音 |
+ | `minimax_only` | `true` | 只允许 MiniMax 出声 |
+ | `minimax_emotion` | `true` | 按情绪设置语气 |
+ | `minimax_emotion_default` | 空 | 没识别到情绪时的固定情绪 |
+@@ -94,9 +95,9 @@
+   ├─ 是否跳过平台？ → 是：只清理文字标签，结束
+   ├─ 清洗文本（去链接/代码/Emoji/Markdown）
+   ├─ 字数是否符合当前模式的上限？ → 否：发文字（清理标签）
+-  ├─ 识别情绪（标记 / 关键词 / 可选判断模型）
++  ├─ MiniMax 总开关开启时，按配置处理情绪（标记 / 关键词 / 可选判断模型）
+   ├─ 普通回复按概率抽取，按需语音跳过抽取
+-  └─ 调用 MiniMax 合成 → 发送语音
++  └─ 调用开关允许的当前 TTS Provider → 成功则发送语音
+ ```
+ 
+ ---
