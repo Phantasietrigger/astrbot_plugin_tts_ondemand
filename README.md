@@ -25,10 +25,10 @@
 ## 环境要求
 
 - AstrBot `>= 4.29.4`
-- 一个可用的 **MiniMax TTS** Provider（`minimax_tts_api`）
+- 一个可用的 TTS Provider。默认使用 **MiniMax TTS**（`minimax_tts_api`），也可以关闭 MiniMax 总开关并为当前会话配置其他 TTS Provider
 - 如果要“按需语音”的自然语言兜底：在 AstrBot 里配置任意 **判断模型 / Decision Provider**（可选）
 
-> 本插件不使用其他 TTS 引擎；建议把 AstrBot 内置 TTS 的触发概率设为 `0`，统一交给本插件控制。
+> 建议把 AstrBot 内置 TTS 的触发概率设为 `0`，统一交给本插件控制。MiniMax 总开关控制本插件发起的 TTS。
 
 ---
 
@@ -68,6 +68,7 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 | `on_demand_decision_threshold` | `0.6` | 判断为“要语音”的概率阈值 |
 | `on_demand_soft_cues` | 见默认值 | 出现这些词才值得调用判断模型，省 Token |
 | `skip_platforms` | `[]` | 跳过的平台，例如填 `webchat` |
+| `minimax_enabled` | `true` | MiniMax 总开关。关闭后停用 MiniMax 合成、情绪识别、情绪提示词和语音标签清理，并忽略 `minimax_only`。当前会话配置 MiniMax 时发文字，配置其他 TTS 时仍可按规则转语音 |
 | `minimax_only` | `true` | 只允许 MiniMax 出声 |
 | `minimax_emotion` | `true` | 按情绪设置语气 |
 | `minimax_emotion_default` | 空 | 没识别到情绪时的固定情绪 |
@@ -94,9 +95,9 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
   ├─ 是否跳过平台？ → 是：只清理文字标签，结束
   ├─ 清洗文本（去链接/代码/Emoji/Markdown）
   ├─ 字数是否符合当前模式的上限？ → 否：发文字（清理标签）
-  ├─ 识别情绪（标记 / 关键词 / 可选判断模型）
+  ├─ MiniMax 总开关开启时，按配置处理情绪（标记 / 关键词 / 可选判断模型）
   ├─ 普通回复按概率抽取，按需语音跳过抽取
-  └─ 调用 MiniMax 合成 → 发送语音
+  └─ 调用开关允许的当前 TTS Provider → 成功则发送语音
 ```
 
 ---

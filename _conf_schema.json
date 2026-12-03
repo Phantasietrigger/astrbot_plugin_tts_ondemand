@@ -303,6 +303,12 @@
     ],
     "hint": "消息里出现任意一个词，才值得调用判断模型。词越少越省，但可能漏判。"
   },
+  "minimax_enabled": {
+    "description": "【MiniMax】总开关",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后，插件停用 MiniMax 合成、只允许 MiniMax 出声、情绪识别、情绪提示词和语音标签清理。当前会话配置 MiniMax 时发文字，配置其他 TTS 时仍可按规则转语音。"
+  },
   "minimax_emotion": {
     "description": "【MiniMax 情绪】按回复情绪设置语音语气",
     "type": "bool",
