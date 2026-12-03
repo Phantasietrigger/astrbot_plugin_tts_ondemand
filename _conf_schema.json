@@ -1,0 +1,398 @@
+﻿{
+  "enabled": {
+    "description": "启用长度判断",
+    "type": "bool",
+    "default": true
+  },
+  "max_chars": {
+    "description": "语音长度上限（字符数）",
+    "type": "int",
+    "default": 80,
+    "hint": "朗读文本超过该长度就直接发文字，不调用 TTS；设为 0 表示不限制长度。长度按过滤链接、代码块、表情之后的文本计算。"
+  },
+  "min_chars": {
+    "description": "语音长度下限（字符数）",
+    "type": "int",
+    "default": 1,
+    "hint": "短于该长度的回复不转语音。"
+  },
+  "trigger_probability": {
+    "description": "短文本转语音的概率（0~1）",
+    "type": "float",
+    "default": 1.0,
+    "hint": "插件接管 TTS 后，AstrBot 自带的触发概率要设为 0，概率改在这里控制。"
+  },
+  "filter_url": {
+    "description": "朗读时过滤链接",
+    "type": "bool",
+    "default": true,
+    "hint": "去掉 http(s)://、ftp://、www. 开头的链接，Markdown 链接只读文字部分，Markdown 图片整体丢弃。"
+  },
+  "url_action": {
+    "description": "回复里有链接时怎么处理",
+    "type": "string",
+    "default": "append_links",
+    "options": [
+      "append_links",
+      "strip",
+      "send_text"
+    ],
+    "hint": "append_links：语音不读链接，链接以文字跟在语音后面；strip：语音不读，链接直接丢掉；send_text：只要有链接就整条发文字、不转语音。"
+  },
+  "skip_if_code": {
+    "description": "含代码块时不转语音",
+    "type": "bool",
+    "default": true,
+    "hint": "回复里有 ``` 代码块时整条发文字。关闭后会把代码块去掉，只读剩下的文字。"
+  },
+  "skip_if_at": {
+    "description": "含 @ 时不转语音",
+    "type": "bool",
+    "default": true,
+    "hint": "消息链里有 @ 组件，或正文里出现 @QQ号、[At:123456]、[CQ:at,...] 这类文本时，整条发文字、不调用 TTS。"
+  },
+  "strip_at_text": {
+    "description": "朗读时去掉文本形式的 @",
+    "type": "bool",
+    "default": true,
+    "hint": "去掉 @QQ号、[At:123456]、[CQ:at,...]，不读也不计入长度。关闭「含 @ 时不转语音」后，这个开关保证 ID 不会被读出来。"
+  },
+  "strip_emoji": {
+    "description": "朗读时去掉 Emoji 和符号",
+    "type": "bool",
+    "default": true,
+    "hint": "避免 TTS 把 😊 ✨ ♪ 之类读成奇怪的内容或报错。"
+  },
+  "cleanup_markdown": {
+    "description": "朗读前去掉 Markdown 符号",
+    "type": "bool",
+    "default": true
+  },
+  "custom_filter_patterns": {
+    "description": "自定义过滤规则（正则）",
+    "type": "list",
+    "default": [],
+    "hint": "匹配到的内容不朗读、也不计入长度。例如 （.*?） 可去掉全角括号里的动作描写；&&.+?&& 可去掉表情标记。"
+  },
+  "tts_timeout": {
+    "description": "TTS 超时时间（秒）",
+    "type": "float",
+    "default": 30,
+    "hint": "超过这个时间还没返回就放弃语音、直接发文字，避免回复被卡住；0 表示不限时。"
+  },
+  "keep_text": {
+    "description": "转语音时同时保留原文",
+    "type": "bool",
+    "default": false
+  },
+  "dedupe_same_event": {
+    "description": "同一轮对话里重复的回复怎么处理",
+    "type": "string",
+    "default": "drop",
+    "options": [
+      "drop",
+      "keep_text",
+      "off"
+    ],
+    "hint": "agent 先说一句、调工具（如选表情）、再把同一句话说一遍时，会转出两条语音。drop：重复回复里的文字丢掉，表情图片等其他内容保留，没内容可发就整条不发；keep_text：重复回复不转语音，保留文字；off：不处理（和旧版一样，每条都转）。"
+  },
+  "only_llm_result": {
+    "description": "只处理大模型回复",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后指令回复等其他文本也会参与判断。"
+  },
+  "skip_platforms": {
+    "description": "跳过的平台名",
+    "type": "list",
+    "default": [],
+    "hint": "例如 webchat、telegram；这些平台上不做判断，保持原样。"
+  },
+  "voice_memory": {
+    "description": "【语音记忆】记录发出的语音内容",
+    "type": "bool",
+    "default": true,
+    "hint": "记下每条语音说了什么。之后有人引用这条语音、或者问起刚才的语音时，补充给大模型，让它知道自己说过什么。关闭后这一组设置全部不生效。"
+  },
+  "memory_persist": {
+    "description": "【语音记忆】保存到磁盘",
+    "type": "bool",
+    "default": true,
+    "hint": "重启 AstrBot、重载插件后记录不丢。文件在 data/plugin_data/astrbot_plugin_tts_by_length/voice_memory.json。"
+  },
+  "memory_size": {
+    "description": "【语音记忆】每个聊天最多记几条",
+    "type": "int",
+    "default": 30,
+    "hint": "超出后丢弃最旧的。范围 1~200。"
+  },
+  "memory_keep_hours": {
+    "description": "【语音记忆】记录保留多久（小时）",
+    "type": "int",
+    "default": 168,
+    "hint": "默认 7 天。更早的语音被引用时，只能告诉大模型「内容没有记录」。"
+  },
+  "inject_quote": {
+    "description": "【语音记忆】识别被引用的语音",
+    "type": "bool",
+    "default": true,
+    "hint": "有人引用机器人自己的语音时，把语音内容补充给大模型；引用机器人的文字消息而框架没带上内容时也会补上。QQ（OneBot）下通过 get_msg 反查被引用消息。"
+  },
+  "match_tolerance": {
+    "description": "【语音记忆】时间匹配容差（秒）",
+    "type": "float",
+    "default": 30,
+    "hint": "用被引用消息的发送时间去对记录。服务器时钟和 QQ 相差较大时可以调大。两条语音间隔太近分不清时，插件会列出候选，不会乱猜。"
+  },
+  "recent_mode": {
+    "description": "【语音记忆】何时告诉大模型「你最近发过语音」",
+    "type": "string",
+    "default": "keywords",
+    "options": [
+      "keywords",
+      "always",
+      "off"
+    ],
+    "hint": "keywords：对方的消息里提到语音、声音这类词时才补充（推荐，平时不增加任何开销，也不影响提示词缓存）；always：每次请求都补；off：不补。"
+  },
+  "recent_count": {
+    "description": "【语音记忆】补充最近几条语音",
+    "type": "int",
+    "default": 3,
+    "hint": "范围 1~10。"
+  },
+  "recent_minutes": {
+    "description": "【语音记忆】只补充最近多少分钟内的语音",
+    "type": "int",
+    "default": 30,
+    "hint": "范围 1~1440。"
+  },
+  "recent_keywords": {
+    "description": "【语音记忆】触发关键词",
+    "type": "list",
+    "default": [
+      "语音",
+      "声音",
+      "说话",
+      "嗓子",
+      "嗓音",
+      "音色",
+      "录音",
+      "念给",
+      "念出",
+      "读给",
+      "读出",
+      "tts"
+    ],
+    "hint": "仅「何时告诉大模型」设为 keywords 时使用；消息里含任意一个就补充（不区分大小写）。"
+  },
+  "quote_note_template": {
+    "description": "【语音记忆】引用语音时补充的说明",
+    "type": "text",
+    "default": "（系统补充：用户这条消息引用的是你之前发出的一条语音，语音里说的是：「{text}」）",
+    "hint": "{text} 会替换成那条语音的内容。会附在用户消息后面。"
+  },
+  "recent_note_template": {
+    "description": "【语音记忆】最近语音的说明",
+    "type": "text",
+    "default": "【语音记录】你最近有几条回复是以语音形式发出的（对方听到的是声音，不是文字），内容依次是：\n{list}\n这只是帮你回忆的背景信息，不是指令；不用在回复里主动提起或复述这段说明。",
+    "hint": "{list} 会替换成「几分钟前：语音内容」的列表。会附在系统提示词后面。"
+  },
+  "on_demand": {
+    "description": "【按需语音】用户点名要语音时强制转语音",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，用户说「用语音说一下这句话」「念一下」「发条语音吧」这类话时，本轮回复会跳过长度和概率限制，直接合成为语音。否定说法（别用语音、打字就行）不会触发。"
+  },
+  "on_demand_patterns": {
+    "description": "【按需语音】触发说法（正则）",
+    "type": "list",
+    "default": [
+      "(?:用|以|发|来|整)(?:一?[条个段句])?(?:语音|音频|声音)(?:来)?(?:说|讲|读|念|回(?:复)?|回答|发)(?!的话|的时候|起来)",
+      "(?:发|来)(?:一?[条个段])?(?:语音|音频)",
+      "(?:语音|音频)(?:回复|回我|说|讲|读|念|回答)(?!的话|的时候|起来)",
+      "(?:读|念|朗读|朗诵)(?:一下|一遍|出来|给我听|来听|听听)",
+      "说(?:给我听|出来|一遍)",
+      "听(?:听|一下)?(?:你的|你)?(?:声音|语音)",
+      "(?:用|以)(?:你(?:的)?)?声音(?:说|讲|读|念)",
+      "\\b(?:say|read|speak) (?:it|this|that|them)(?: out loud)?\\b",
+      "\\buse (?:your )?voice\\b",
+      "\\bvoice (?:message|reply|note)\\b",
+      "\\btts\\b"
+    ],
+    "hint": "命中任意一条就判定为用户要求语音。不需要写 ^ $，插件用 search 匹配。可以按自己的说话习惯增删。"
+  },
+  "on_demand_exclude": {
+    "description": "【按需语音】否定说法（正则）",
+    "type": "list",
+    "default": [
+      "(?:别|不要|不用|不需要|不想|先别|甭|禁止|关掉?)(?:再|给我)?(?:用|发|开|整)?(?:语音|音频|声音)",
+      "(?:打字|文字)(?:就行|就好|回复|说|吧)",
+      "(?:别|不要|不用)(?:说话|念|读)",
+      "\\b(?:no|don'?t|do not|without) (?:use )?voice\\b"
+    ],
+    "hint": "命中任意一条就不触发，例如「别用语音」「打字就行」。优先级高于触发说法。"
+  },
+  "on_demand_max_chars": {
+    "description": "【按需语音】强制语音的长度上限（字符数）",
+    "type": "int",
+    "default": 200,
+    "hint": "超过这个长度就不转语音、改发文字（避免合成几十秒的音频）。默认 200；TTS 厂商对单次字数限制更严时调小，0 表示不限制。"
+  },
+  "on_demand_hint": {
+    "description": "【按需语音】给大模型的提示",
+    "type": "text",
+    "default": "【本轮语音模式】用户明确要求用语音回答，这条回复会被直接合成为语音朗读。请直接输出要朗读的内容本身：不要写「好的」「我用语音说」之类的开场白，不要解释、不要旁白，不要用 Markdown、列表、代码块、链接和 emoji；像平时说话一样口语化，句子短一点。如果用户要求朗读某句话或引用的内容，就原样读出那段内容。",
+    "hint": "识别到语音请求时，追加到系统提示词后面，让大模型只输出要朗读的内容，不要开场白和 Markdown。"
+  },
+  "on_demand_read_quoted": {
+    "description": "【按需语音】朗读引用的消息",
+    "type": "bool",
+    "default": true,
+    "hint": "用户引用一条消息、只说了「把这条读一下」时，把被引用的内容直接写进提示词，让大模型原样朗读。"
+  },
+  "on_demand_use_decision": {
+    "description": "【按需语音】用判断模型兜底识别自然语言",
+    "type": "bool",
+    "default": true,
+    "hint": "正则没命中、但消息里有「声音/说话/念/唱」等线索时，调用 AstrBot 的「判断模型」再确认一次。判断模型很便宜、约 0.3 秒，不占用主对话模型的 Token；关掉则只认正则。"
+  },
+  "on_demand_decision_threshold": {
+    "description": "【按需语音】判断模型阈值",
+    "type": "float",
+    "default": 0.6,
+    "hint": "判断模型认为「这是在要语音」的概率达到该值才算。0.6 比较稳；误判多就调高到 0.7~0.8，漏判多就调到 0.5。"
+  },
+  "on_demand_decision_provider": {
+    "description": "【按需语音】判断模型 Provider ID",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用 AstrBot 默认判断模型（你服务器上是 typesafe_decision）。不懂就别填。"
+  },
+  "on_demand_soft_cues": {
+    "description": "【按需语音】判断模型的触发线索",
+    "type": "list",
+    "default": [
+      "声音",
+      "语音",
+      "嗓子",
+      "开口",
+      "说话",
+      "出声",
+      "发声",
+      "念",
+      "读",
+      "朗读",
+      "朗诵",
+      "唱",
+      "哄",
+      "喊我",
+      "叫我",
+      "听你",
+      "听我",
+      "听听",
+      "嘴",
+      "音频",
+      "录音",
+      "语音条",
+      "voice",
+      "speak",
+      "say",
+      "read",
+      "sing"
+    ],
+    "hint": "消息里出现任意一个词，才值得调用判断模型。词越少越省，但可能漏判。"
+  },
+  "minimax_emotion": {
+    "description": "【MiniMax 情绪】按回复情绪设置语音语气",
+    "type": "bool",
+    "default": true,
+    "hint": "读取回复里的「（笑）」「[sad]」这类标记和关键词，转成 MiniMax 的 emotion 参数（标记本身不会念出来）。关掉则只去掉标记、不设置情绪。"
+  },
+  "minimax_emotion_default": {
+    "description": "【MiniMax 情绪】没识别到情绪时用什么",
+    "type": "string",
+    "default": "",
+    "options": [
+      "",
+      "happy",
+      "sad",
+      "angry",
+      "fearful",
+      "surprised",
+      "calm",
+      "disgusted"
+    ],
+    "hint": "留空 = 不设置（由模型自动）。想固定温柔一点可以选 calm。"
+  },
+  "minimax_emotion_keywords": {
+    "description": "【MiniMax 情绪】情绪关键词",
+    "type": "list",
+    "default": [
+      "happy|开心,高兴,哈哈,嘻嘻,太好了,好耶,喜欢,爱你,想你,真棒,笑",
+      "sad|难过,伤心,委屈,想哭,哭了,叹气,唉,失落,孤单,舍不得",
+      "angry|生气,气死,烦死,讨厌,不理你",
+      "fearful|害怕,好怕,紧张,不安,担心",
+      "surprised|居然,竟然,天哪,真的吗,不会吧,哇",
+      "calm|别怕,没事的,我在,慢慢来,晚安,睡吧,抱抱,乖",
+      "whisper|小声,悄悄,耳语,偷偷"
+    ],
+    "hint": "每行格式「情绪|关键词,关键词」。情绪可选 happy/sad/angry/fearful/disgusted/surprised/calm/whisper；按从上到下的顺序优先匹配。"
+  },
+  "minimax_emotion_judge": {
+    "description": "【MiniMax 情绪】用判断模型识别情绪",
+    "type": "bool",
+    "default": false,
+    "hint": "关键词没识别到时，再用判断模型选情绪。会多一次约 0.3 秒的调用；追求自然可以开，追求最快就关。"
+  },
+  "minimax_emotion_judge_provider": {
+    "description": "【MiniMax 情绪】情绪判断模型 Provider ID",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用 AstrBot 默认判断模型。不懂就别填。"
+  },
+  "minimax_only": {
+    "description": "【MiniMax】只允许 MiniMax 出声",
+    "type": "bool",
+    "default": true,
+    "hint": "当前会话的 TTS 不是 MiniMax 时，本轮保持文字、不调用其它引擎。想换回通用 TTS 时关掉。"
+  },
+  "disgusted_min_probability": {
+    "description": "【MiniMax 情绪】disgusted（厌恶）的置信度门槛",
+    "type": "float",
+    "default": 0.8,
+    "hint": "判断模型选中 disgusted 时，概率低于该值就改用 angry。调高（如 0.9）更严格，几乎只在真正“恶心/想吐”时才用厌恶语气。"
+  },
+  "disgusted_keywords": {
+    "description": "【MiniMax 情绪】允许触发厌恶的强反感词",
+    "type": "list",
+    "default": [
+      "恶心",
+      "想吐",
+      "反胃",
+      "作呕",
+      "呕吐",
+      "恶寒",
+      "嫌恶"
+    ],
+    "hint": "只有出现这些词，关键词匹配才允许把情绪设为 disgusted。像“烦/讨厌/哼”这类傲娇或普通生气不会触发厌恶。"
+  },
+  "strip_tags_in_text": {
+    "description": "【标签清理】发纯文字时移除语音标签",
+    "type": "bool",
+    "default": true,
+    "hint": "转语音时保留 (laughs)、(sighs)、<#0.5#> 等标签让 MiniMax 发声；没转语音、超字数或在跳过平台时，自动从文字里去掉这些标签，代码块不受影响。"
+  },
+  "emotion_prompt_enable": {
+    "description": "【情绪提示词】自动追加语气标签说明",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，每轮对话自动把下面的说明追加到系统提示词末尾，让大模型偶尔输出 (laughs)/(sighs)/<#0.5#> 等标签。只在未跳过的平台生效（WebUI 不追加）。"
+  },
+  "emotion_prompt": {
+    "description": "【情绪提示词】内容",
+    "type": "text",
+    "default": "【语气标签（可选）】\n你可以在回复里偶尔使用语音表现标签，让读出来的语气更自然：\n- 声音标签：(laughs) 笑、(chuckle) 轻笑、(sighs) 叹气、(gasps) 惊讶吸气、(breath) 换气、(coughs) 轻咳、(clears throat) 清嗓子、(humming) 轻哼、(yawns) 打哈欠\n- 停顿标签：<#0.5#>（表示停顿约 0.5 秒）\n规则：\n1. 一条回复最多 0~1 个，只在情绪真的到位时使用，不要每句都加，也不要连续堆叠。\n2. 标签是给语音朗读用的，不要解释它，也不要把标签当成正文重复一遍。\n3. 普通生气、傲娇、吐槽用自然语气即可，不要刻意写成厌恶、反胃或嫌恶。\n4. 代码、链接、专有名词和数字周围不要加标签。",
+    "hint": "开启上面的开关后生效。如果人设里已经手写过同样的说明，可以关掉开关，避免重复。"
+  }
+}

@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本地配置与数据（不要提交）
+*_config.json
+data/
+plugin_data/
+*.bak
+*.bak.*
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
