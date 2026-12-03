@@ -264,10 +264,10 @@
     "hint": "判断模型认为「这是在要语音」的概率达到该值才算。0.6 比较稳；误判多就调高到 0.7~0.8，漏判多就调到 0.5。"
   },
   "on_demand_decision_provider": {
-    "description": "【按需语音】判断模型 Provider ID",
+    "description": "【按需语音】指定判断模型（可选）",
     "type": "string",
     "default": "",
-    "hint": "留空使用 AstrBot 默认判断模型（你服务器上是 typesafe_decision）。不懂就别填。"
+    "hint": "留空时使用 AstrBot 当前的默认判断模型，一般保持留空即可。需要指定时，在「服务商」页面找到判断模型的 ID 填入。"
   },
   "on_demand_soft_cues": {
     "description": "【按需语音】判断模型的触发线索",
@@ -346,10 +346,10 @@
     "hint": "关键词没识别到时，再用判断模型选情绪。会多一次约 0.3 秒的调用；追求自然可以开，追求最快就关。"
   },
   "minimax_emotion_judge_provider": {
-    "description": "【MiniMax 情绪】情绪判断模型 Provider ID",
+    "description": "【MiniMax 情绪】指定情绪判断模型（可选）",
     "type": "string",
     "default": "",
-    "hint": "留空使用 AstrBot 默认判断模型。不懂就别填。"
+    "hint": "留空时使用 AstrBot 当前的默认判断模型，一般保持留空即可。需要指定时，在「服务商」页面找到判断模型的 ID 填入。"
   },
   "minimax_only": {
     "description": "【MiniMax】只允许 MiniMax 出声",
