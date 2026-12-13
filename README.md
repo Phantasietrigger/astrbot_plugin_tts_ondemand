@@ -108,6 +108,12 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 
 ---
 
+## 合并回复中的重复过渡语
+
+可选开关 `dedupe_adjacent_plain_segments` 默认关闭，旧配置缺少此项时也保持原行为。仅在非流式 Agent 开启中间消息合并、正常结束且工具调用和回复能与各阶段文本逐一对应时生效。相邻阶段中完全相同的独立文本片段只朗读一次。例如三段「我先查查」「我先查查」「找到结果」开启后读作「我先查查找到结果」。
+
+单个片段内部重复、明确要求逐字或引用朗读、阶段边界不可靠时保留原文。只调整朗读候选，历史和合成失败时回落的文字不变。原有 `dedupe_same_event` 仍独立处理同一事件的多次发送。长度限制和概率规则保持不变。
+
 ## 致谢与许可
 
 - 本项目基于 [zhouinzhe/astrbot_plugin_tts_by_length](https://github.com/zhouinzhe/astrbot_plugin_tts_by_length)（MIT）修改而来，保留原作者的版权声明。
