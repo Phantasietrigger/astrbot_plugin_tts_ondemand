@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import random
@@ -56,6 +57,79 @@ _REPLY_TYPE = getattr(Comp, "Reply", None)
 _STATE_KEY = "_tts_by_length_state"  # 事件上记录“已转过语音的文本”
 _CLAIM_ATTR = "_tts_by_length_claimed"  # 结果对象上的“已有人在处理”标记，防止并发重复合成
 _NON_WORD = re.compile(r"[\W_]+")  # 比较内容是否相同时，忽略标点和空白
+
+_SEGMENTS_KEY = "_tts_by_length_merged_segments"
+_VERBATIM = re.compile(r"逐字|原文|照读|照念|一字不|原封不动|原样|朗读|复读|照着念|verbatim|exactly as (?:written|given)|word.for.word", re.I)
+_PROTECTED = re.compile(r"`|~~~|\[.*?\]\(|://|<[^>]+>|^\s*>", re.M)
+
+
+def _agent_segments(messages) -> tuple[bytes, ...]:
+    """只采纳本轮独立的 assistant 消息，工具结果必须与前一条调用相邻。"""
+    segments = []
+    after_tool = False
+    result_ids = set()
+    for message in reversed(messages):
+        role = getattr(message, "role", None)
+        if role == "user":
+            if not after_tool and len(segments) >= 2:
+                return tuple(reversed(segments))
+            break
+        if role == "tool" and segments:
+            result_id = getattr(message, "tool_call_id", None)
+            if not result_id or result_id in result_ids:
+                break
+            result_ids.add(result_id)
+            after_tool = True
+            continue
+        if role != "assistant" or bool(segments) != after_tool:
+            break
+        calls = getattr(message, "tool_calls", None) or ()
+        call_ids = {getattr(call, "id", None) for call in calls}
+        if len(calls) != len(call_ids) or call_ids != result_ids:
+            break
+        content = getattr(message, "content", None)
+        if not isinstance(content, list):
+            break
+        parts = [p for p in content if getattr(p, "type", None) != "think"]
+        if len(parts) != 1 or getattr(parts[0], "type", None) != "text":
+            break
+        text = getattr(parts[0], "text", None)
+        if not isinstance(text, str) or not text.strip():
+            break
+        result_ids.clear()
+        segments.append(hashlib.sha256(text.encode()).digest())
+        after_tool = False
+    return ()
+
+
+def _speech_candidate(chain, segments) -> str | None:
+    """独立回复与 Plain 逐一对应时，仅合并相邻且相同的普通朗读片段。"""
+    if not segments:
+        return None
+    texts = []
+    previous = None
+    index = 0
+    for item in chain:
+        if not isinstance(item, Comp.Plain):
+            previous = None
+            continue
+        text = item.text or ""
+        if index >= len(segments) or hashlib.sha256(text.encode()).digest() != segments[index]:
+            return None
+        index += 1
+        # A multi-part code fence can contain identical lines that must survive.
+        if text.count("```") % 2 or text.count("~~~") % 2:
+            return None
+        key = text.strip()
+        if not key or _PROTECTED.search(text) or _URL.search(text) or _AT_TEXT.search(text):
+            previous = None
+        else:
+            if key == previous:
+                continue
+            previous = key
+        texts.append(text)
+    return "".join(texts) if index == len(segments) else None
+
 
 # ---------- 语音记忆（v2.0） ----------
 _SAVE_DELAY = 3.0  # 落盘防抖：连续几条语音只写一次盘
@@ -374,6 +448,7 @@ class Settings:
     tts_timeout: float
     keep_text: bool
     dedupe: str
+    dedupe_adjacent_plain_segments: bool
     # 语音记忆
     memory: bool
     memory_persist: bool
@@ -747,6 +822,9 @@ class TTSLengthGate(Star):
             patterns=self._compiled_patterns(_as_list(c.get("custom_filter_patterns"))),
             tts_timeout=_as_float(c.get("tts_timeout"), 30.0, lo=0.0),
             keep_text=_as_bool(c.get("keep_text"), False),
+            dedupe_adjacent_plain_segments=_as_bool(
+                c.get("dedupe_adjacent_plain_segments"), False
+            ),
             dedupe=_as_str(c.get("dedupe_same_event"), "drop"),
             memory=_as_bool(c.get("voice_memory"), True),
             memory_persist=_as_bool(c.get("memory_persist"), True),
@@ -978,7 +1056,7 @@ class TTSLengthGate(Star):
 
     # ---------- 判断：这条回复要不要转语音 ----------
     @staticmethod
-    def _decide(chain, cfg: Settings, force: bool = False) -> "_Plan | None":
+    def _decide(chain, cfg: Settings, force: bool = False, segments=()) -> "_Plan | None":
         """返回 None 表示保持文字；否则返回朗读材料。
 
         force=True 是「用户点名要语音」：跳过长度、概率和 @/代码块限制，
@@ -994,7 +1072,8 @@ class TTSLengthGate(Star):
             return None
 
         raw = "".join((getattr(c, "text", "") or "") for c in chain if isinstance(c, Comp.Plain))
-        spoken, urls, has_code, has_at = _prepare(raw, cfg)
+        candidate = _speech_candidate(chain, segments)
+        spoken, urls, has_code, has_at = _prepare(candidate or raw, cfg)
 
         if has_code and cfg.skip_if_code:
             logger.debug("[tts_ondemand] 含代码块，直接发文字")
@@ -1114,6 +1193,31 @@ class TTSLengthGate(Star):
         except Exception as exc:  # noqa: BLE001  清理标签失败不能影响消息发送
             logger.debug(f"[tts_ondemand] 清理语音标签失败（已忽略）: {exc}")
 
+    @filter.on_agent_done()
+    async def remember_merged_segments(self, event: AstrMessageEvent, run_context, response):
+        """转语音前保留独立阶段的校验值；不保存原文，不修改模型历史。"""
+        if not _as_bool(self.config.get("dedupe_adjacent_plain_segments"), False):
+            return
+        event.set_extra(_SEGMENTS_KEY, ())
+        if getattr(run_context, "run_end_reason", None) != "completed" or response is None:
+            return
+        if _first_reply(event) or _VERBATIM.search(event.message_str or ""):
+            return
+        segments = _agent_segments(getattr(run_context, "messages", None) or ())
+        if segments:
+            event.set_extra(_SEGMENTS_KEY, segments)
+
+    def _merged_segments(self, event, result):
+        segments = event.get_extra(_SEGMENTS_KEY)
+        if not segments or not result.is_llm_result():
+            return ()
+        event.set_extra(_SEGMENTS_KEY, ())
+        conf = self.context.get_config(umo=event.unified_msg_origin)
+        settings = conf.get("provider_settings", {})
+        if settings.get("streaming_response") is not False:
+            return ()
+        return segments if settings.get("buffer_intermediate_messages") is True else ()
+
     # 优先级放低：让改写文本的插件（如表情插件）先处理，TTS 最后再判断
     @filter.on_decorating_result(priority=-100)
     async def gate_tts(self, event: AstrMessageEvent):
@@ -1145,7 +1249,8 @@ class TTSLengthGate(Star):
             if callable(is_llm) and not is_llm():
                 return
 
-        plan = self._decide(result.chain, cfg, force=force)
+        segments = self._merged_segments(event, result) if cfg.dedupe_adjacent_plain_segments else ()
+        plan = self._decide(result.chain, cfg, force=force, segments=segments)
         if plan is None:
             if force:
                 logger.info("[tts_ondemand] 按需语音：本轮没有可朗读内容或超过上限，保持文字")

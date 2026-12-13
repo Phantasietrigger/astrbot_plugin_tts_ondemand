@@ -85,6 +85,12 @@
     "type": "bool",
     "default": false
   },
+  "dedupe_adjacent_plain_segments": {
+    "description": "合并 Agent 中间消息时，避免朗读相邻的重复回复",
+    "type": "bool",
+    "default": false,
+    "hint": "仅非流式、已开启合并且能核对每个独立回复边界时生效。保留原文字和单段内的重复，跳过引用与逐字朗读。"
+  },
   "dedupe_same_event": {
     "description": "同一轮对话里重复的回复怎么处理",
     "type": "string",
