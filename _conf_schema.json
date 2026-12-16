@@ -22,6 +22,24 @@
     "default": 1.0,
     "hint": "插件接管 TTS 后，AstrBot 自带的触发概率要设为 0，概率改在这里控制。"
   },
+  "anchor_language": {
+    "type": "string",
+    "description": "【多语言锚定】语音语言",
+    "default": "关闭",
+    "options": [
+      "关闭",
+      "日语",
+      "英语"
+    ],
+    "hint": "关闭时朗读原文。选择目标语言后，仅在确定发送语音时翻译为口语台词；失败则发原文。字数上限按翻译前计算。"
+  },
+  "anchor_provider": {
+    "type": "string",
+    "description": "【多语言锚定】翻译模型（可选）",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "留空使用当前会话对话模型。仅发送待译台词，不附聊天历史；每条待合成语音增加一次模型调用。"
+  },
   "filter_url": {
     "description": "朗读时过滤链接",
     "type": "bool",
