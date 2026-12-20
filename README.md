@@ -1,3 +1,5 @@
+<img src="./logo.png" width="88" height="88" align="right" alt="TTS 按需语音">
+
 # TTS 按需语音（astrbot_plugin_tts_ondemand）
 
 给 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 用的 TTS 智能分流插件：**短句按概率转语音，长文发文字；用户点名要语音时可跳过概率**。默认配合 **MiniMax T2A** 使用，支持按情绪调整语气，并能把正文里的语音标签在发文字时自动清掉。
@@ -60,6 +62,8 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 | 配置项 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 插件总开关 |
+| `respect_session_tts` | `true` | 遵循 AstrBot 会话 TTS 开关。关闭此选项可让插件独立控制 |
+| `tts_timeout` | `30` | 情绪直连与普通合成共享的秒数，翻译和判断另计。0 表示插件不限时 |
 | `max_chars` | `80` | 普通语音的字数上限，超过发文字；`0` = 不限 |
 | `min_chars` | `1` | 太短不转语音 |
 | `trigger_probability` | `1.0` | 普通短句转语音的概率 |
@@ -98,6 +102,7 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 
 ```
 收到回复
+  ├─ 会话禁用 TTS 或按需模式识别到明确拒绝语音？ → 保留文字
   ├─ 是否跳过平台？ → 是：只清理文字标签，结束
   ├─ 清洗文本（去链接/代码/Emoji/Markdown）
   ├─ 字数是否符合当前模式的上限？ → 否：发文字（清理标签）
@@ -108,6 +113,16 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 ```
 
 ---
+
+## v2.6.1 升级说明
+
+保留原有配置键和已保存的自定义列表。缺失的按需长度上限默认为 200，显式设置的 0 仍表示不限长。启用按需识别后，“别发语音”“打字就行”等明确要求会阻止本插件本轮合成。自定义排除规则仍只排除强制语音。其他插件和 AstrBot 内置语音需分别配置。
+
+同一事件按原文去重，保留不同链接、数字和标点。引用素材和最近语音记录随本轮用户消息传入模型。语音记忆在 AstrBot 发送后钩子触发时记录，平台实际送达情况取决于适配器。过期记录立即停止参与查询，每 10 分钟清理一次，重载时等待写盘完成。
+
+## 本地测试
+
+在插件目录运行 `python -m unittest discover -s tests -v`。默认使用离线模拟组件，无需密钥。已安装 AstrBot 的独立测试环境可以设置环境变量 `REAL_ASTRBOT=1` 以使用框架组件。两种模式均模拟服务商和平台发送。
 
 ## MiniMax 情绪说明
 

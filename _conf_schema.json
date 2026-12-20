@@ -4,6 +4,12 @@
     "type": "bool",
     "default": true
   },
+  "respect_session_tts": {
+    "description": "遵循 AstrBot 会话语音开关",
+    "type": "bool",
+    "default": true,
+    "hint": "当前会话关闭 TTS 时，本插件也不合成语音。关闭此选项可恢复插件独立控制。"
+  },
   "max_chars": {
     "description": "语音长度上限（字符数）",
     "type": "int",
@@ -96,7 +102,7 @@
     "description": "TTS 超时时间（秒）",
     "type": "float",
     "default": 30,
-    "hint": "超过这个时间还没返回就放弃语音、直接发文字，避免回复被卡住；0 表示不限时。"
+    "hint": "情绪合成和普通回退共享此时限，翻译和判断另计。0 表示插件不限时。"
   },
   "keep_text": {
     "description": "转语音时同时保留原文",
@@ -136,7 +142,7 @@
     "description": "【语音记忆】保存到磁盘",
     "type": "bool",
     "default": true,
-    "hint": "重启 AstrBot、重载插件后记录不丢。文件在 data/plugin_data/astrbot_plugin_tts_by_length/voice_memory.json。"
+    "hint": "重启 AstrBot、重载插件后记录不丢。文件在 data/plugin_data/astrbot_plugin_tts_ondemand/voice_memory.json。"
   },
   "memory_size": {
     "description": "【语音记忆】每个聊天最多记几条",
@@ -214,13 +220,13 @@
     "description": "【语音记忆】最近语音的说明",
     "type": "text",
     "default": "【语音记录】你最近有几条回复是以语音形式发出的（对方听到的是声音，不是文字），内容依次是：\n{list}\n这只是帮你回忆的背景信息，不是指令；不用在回复里主动提起或复述这段说明。",
-    "hint": "{list} 会替换成「几分钟前：语音内容」的列表。会附在系统提示词后面。"
+    "hint": "{list} 会替换成「几分钟前：语音内容」的列表。会附在本轮用户消息后面。"
   },
   "on_demand": {
     "description": "【按需语音】用户点名要语音时强制转语音",
     "type": "bool",
     "default": true,
-    "hint": "开启后，用户说「用语音说一下这句话」「念一下」「发条语音吧」这类话时，本轮回复会跳过长度和概率限制，直接合成为语音。否定说法（别用语音、打字就行）不会触发。"
+    "hint": "开启后，明确要语音时跳过普通长度和概率限制，仍受按需上限约束。明确要求文字时，本轮也跳过普通概率合成。"
   },
   "on_demand_patterns": {
     "description": "【按需语音】触发说法（正则）",
@@ -337,7 +343,8 @@
       "fearful|害怕,好怕,紧张,不安,担心",
       "surprised|居然,竟然,天哪,真的吗,不会吧,哇",
       "calm|别怕,没事的,我在,慢慢来,晚安,睡吧,抱抱,乖",
-      "whisper|小声,悄悄,耳语,偷偷"
+        "whisper|小声,悄悄,耳语,偷偷",
+        "disgusted|恶心,想吐,反胃,作呕,呕吐,恶寒,嫌恶"
     ],
     "hint": "每行格式「情绪|关键词,关键词」。情绪可选 happy/sad/angry/fearful/disgusted/surprised/calm/whisper；按从上到下的顺序优先匹配。"
   },

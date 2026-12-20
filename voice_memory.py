@@ -9,6 +9,7 @@
 import json
 import os
 import re
+import tempfile
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -38,6 +39,7 @@ class VoiceMemory:
         self.path = path
         self.max_chats = max_chats
         self.dirty = False
+        self.keep_seconds = 7 * 86400
         self._chats: "OrderedDict[str, list[VoiceRecord]]" = OrderedDict()
 
     # ---------- 写入 ----------
@@ -59,6 +61,7 @@ class VoiceMemory:
         rec = VoiceRecord(text=text, ts=now)
         records = self._chats.setdefault(chat, [])
         records.append(rec)
+        self.keep_seconds = keep_seconds
         self._chats.move_to_end(chat)
         self._trim(records, per_chat, keep_seconds, now)
         while len(self._chats) > self.max_chats:
@@ -83,7 +86,8 @@ class VoiceMemory:
     ) -> list:
         """最近 within_seconds 秒内的语音，由旧到新，最多 limit 条。"""
         now = time.time() if now is None else now
-        records = [r for r in self._chats.get(chat, ()) if now - r.ts <= within_seconds]
+        window = min(within_seconds, self.keep_seconds)
+        records = [r for r in self._chats.get(chat, ()) if now - r.ts <= window]
         return records[-max(1, limit):]
 
     def find(
@@ -101,7 +105,8 @@ class VoiceMemory:
         2. 否则按「被引用消息的发送时间」找最近的一条（只在还没绑定 ID 的记录里找）；
            如果最近的两条差距太小（< min_gap 秒），说明分不清，返回 ambiguous 而不是瞎猜。
         """
-        records = self._chats.get(chat) or []
+        now = time.time()
+        records = [r for r in self._chats.get(chat, ()) if now - r.ts <= self.keep_seconds]
         msg_id = str(msg_id or "")
         if msg_id:
             for rec in reversed(records):
@@ -134,16 +139,20 @@ class VoiceMemory:
     def write(path: Path, snapshot: dict) -> None:
         """先写临时文件再替换，写到一半断电也不会把旧文件弄坏。"""
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(snapshot, fh, ensure_ascii=False)
+            os.replace(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)
 
     def save(self) -> None:
         if self.path is None:
             return
         snapshot = self.snapshot()
-        self.dirty = False
         self.write(self.path, snapshot)
+        self.dirty = False
 
     def load(self) -> int:
         """从磁盘读回记录，返回读到的条数。文件损坏时挪到 .bad，从空白开始。"""
@@ -173,9 +182,13 @@ class VoiceMemory:
         return sum(len(v) for v in loaded.values())
 
     def prune(self, per_chat: int, keep_seconds: float) -> None:
-        """按当前配置清理过期、超量的记录（启动时调用一次）。"""
+        """按当前配置清理过期、超量的记录，并让下一次保存同步删除。"""
+        self.keep_seconds = keep_seconds
         now = time.time()
         for chat in list(self._chats):
+            before = len(self._chats[chat])
             self._trim(self._chats[chat], per_chat, keep_seconds, now)
+            if len(self._chats[chat]) != before:
+                self.dirty = True
             if not self._chats[chat]:
                 del self._chats[chat]
