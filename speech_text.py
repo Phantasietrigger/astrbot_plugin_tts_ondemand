@@ -2,6 +2,16 @@
 
 import re
 
+# 文本形式的 @：@123456（QQ 号）、AstrBot 的 [At:123456]、OneBot 的 [CQ:at,qq=123456]。
+# 前面不能紧跟字母数字或 . / : 等，避免误伤邮箱（a@b.com）和链接（/@user）。
+# 不匹配 "@昵称"：昵称没有固定边界，容易把 "@了@了" 这类正常句子误判成艾特。
+AT_TEXT = re.compile(
+    r"\[At:[^\]]*\]"
+    r"|\[CQ:at,[^\]]*\]"
+    r"|(?<![A-Za-z0-9_.\-/+%:])[@＠]\d{5,12}(?!\d)",
+    re.IGNORECASE,
+)
+
 FENCE = re.compile(r"(?P<mark>`{3,}|~{3,}).*?(?:(?P=mark)|\Z)", re.S)
 # 允许 URL 中有成对括号和中文路径。域名后直接接中文正文时不将正文吞掉。
 _URL_HEAD = re.compile(r"^(?:https?://|ftp://|www\.)", re.I)

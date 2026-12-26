@@ -1,12 +1,11 @@
 import asyncio
-import hashlib
 import json
 import random
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Callable
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
@@ -21,17 +20,27 @@ except ModuleNotFoundError as exc:
     SessionServiceManager = None  # AstrBot 4.30 将会话开关并入生效配置
 
 if __package__:
-    from . import diagnostics, emotion_rules, speech_text, tts_config, voice_intent, voice_synthesis, voice_translation
+    from . import (
+        agent_speech,
+        diagnostics,
+        emotion_rules,
+        speech_text,
+        tts_config,
+        voice_intent,
+        voice_synthesis,
+        voice_translation,
+    )
     from .tts_config import Settings, SettingsReader
     from .voice_memory import VoiceMemory
 else:  # 单文件加载入口（例如离线测试）
-    import emotion_rules
+    import agent_speech
     import diagnostics
-    import voice_translation
-    import voice_synthesis
+    import emotion_rules
     import speech_text
     import tts_config
     import voice_intent
+    import voice_synthesis
+    import voice_translation
     from tts_config import Settings, SettingsReader
     from voice_memory import VoiceMemory
 
@@ -40,16 +49,6 @@ _PLUGIN_NAME = "astrbot_plugin_tts_ondemand"
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]+")
 _SPACES = re.compile(r"\s+")
 _SPEAKABLE = re.compile(r"\w")  # 至少有一个字母/数字/汉字，否则没东西可读
-
-# 文本形式的 @：@123456（QQ 号）、AstrBot 的 [At:123456]、OneBot 的 [CQ:at,qq=123456]。
-# 前面不能紧跟字母数字或 . / : 等，避免误伤邮箱（a@b.com）和链接（/@user）。
-# 不匹配 "@昵称"：昵称没有固定边界，容易把 "@了@了" 这类正常句子误判成艾特。
-_AT_TEXT = re.compile(
-    r"\[At:[^\]]*\]"
-    r"|\[CQ:at,[^\]]*\]"
-    r"|(?<![A-Za-z0-9_.\-/+%:])[@＠]\d{5,12}(?!\d)",
-    re.IGNORECASE,
-)
 
 # 消息链里真正的 @ 组件（At / AtAll）。用 getattr 兼容不同版本。
 _AT_TYPES = tuple(t for t in (getattr(Comp, "At", None), getattr(Comp, "AtAll", None)) if t)
@@ -62,93 +61,13 @@ _REPLY_TYPE = getattr(Comp, "Reply", None)
 _STATE_KEY = "_tts_by_length_state"  # 事件上记录“已转过语音的文本”
 _CLAIM_ATTR = "_tts_by_length_claimed"  # 结果对象上的“已有人在处理”标记，防止并发重复合成
 
-# 阶段校验与相邻片段去重改编自 YukiKaguraA 的 PR #1。
 _SEGMENTS_KEY = "_tts_by_length_merged_segments"
-_VERBATIM = re.compile(
-    r"逐字|原文|照读|照念|一字不|原封不动|原样|朗读|复读|照着念|一字一句|読み上げ|そのまま読|"
-    r"verbatim|exactly as (?:written|given)|word.for.word|read (?:it )?aloud",
-    re.I,
-)
-_PROTECTED = re.compile(r"`|~~~|\[.*?\]\(|://|<[^>]+>|^\s*>", re.M)
-
-
-def _agent_segments(messages) -> tuple[bytes, ...]:
-    """只采纳本轮独立的 assistant 消息，工具结果必须与前一条调用相邻。"""
-    segments = []
-    after_tool = False
-    result_ids = set()
-    for message in reversed(messages):
-        role = getattr(message, "role", None)
-        if role == "user":
-            if not after_tool and len(segments) >= 2:
-                return tuple(reversed(segments))
-            break
-        if role == "tool" and segments:
-            result_id = getattr(message, "tool_call_id", None)
-            if not result_id or result_id in result_ids:
-                break
-            result_ids.add(result_id)
-            after_tool = True
-            continue
-        if role != "assistant" or bool(segments) != after_tool:
-            break
-        calls = getattr(message, "tool_calls", None) or ()
-        call_ids = {getattr(call, "id", None) for call in calls}
-        if len(calls) != len(call_ids) or call_ids != result_ids:
-            break
-        content = getattr(message, "content", None)
-        if content is None and calls:
-            content = []
-        if not isinstance(content, list):
-            break
-        parts = [p for p in content if getattr(p, "type", None) != "think"]
-        # 纯工具调用没有可见文本，仍须核对调用与返回，不能占用 Plain 的位置。
-        if not parts and calls:
-            result_ids.clear()
-            after_tool = False
-            continue
-        if len(parts) != 1 or getattr(parts[0], "type", None) != "text":
-            break
-        text = getattr(parts[0], "text", None)
-        if not isinstance(text, str) or not text.strip():
-            break
-        result_ids.clear()
-        segments.append(hashlib.sha256(text.encode()).digest())
-        after_tool = False
-    return ()
 
 
 def _speech_candidate(chain, segments, mode="dedupe") -> str | None:
-    """逐一核对阶段边界后，提取最终回复或合并相邻的重复片段。"""
-    if not segments or mode not in ("dedupe", "final"):
-        return None
-    texts = []
-    previous = None
-    index = 0
-    for item in chain:
-        if not isinstance(item, Comp.Plain):
-            previous = None
-            continue
-        text = item.text or ""
-        if index >= len(segments) or hashlib.sha256(text.encode()).digest() != segments[index]:
-            return None
-        index += 1
-        # 代码块跨组件时，重复行可能有语义。
-        if text.count("```") % 2 or text.count("~~~") % 2:
-            return None
-        if mode == "final":
-            if index == len(segments):
-                texts.append(text)
-            continue
-        key = text.strip()
-        if not key or _PROTECTED.search(text) or speech_text.URL.search(text) or _AT_TEXT.search(text):
-            previous = None
-        else:
-            if key == previous:
-                continue
-            previous = key
-        texts.append(text)
-    return "".join(texts) if index == len(segments) else None
+    # 非文本组件是片段边界，不能跨过它们合并重复句子。
+    parts = ((item.text or "") if isinstance(item, Comp.Plain) else None for item in chain)
+    return agent_speech.candidate(parts, segments, mode)
 
 
 # ---------- 语音记忆（v2.0） ----------
@@ -214,9 +133,9 @@ def _prepare(raw: str, cfg: Settings) -> tuple:
     text, urls = speech_text.extract_links(text, cfg.filter_url)
 
     # 先检测再过滤：检测结果交给上层决定要不要整条发文字
-    has_at = bool(_AT_TEXT.search(text))
+    has_at = bool(speech_text.AT_TEXT.search(text))
     if cfg.strip_at_text:
-        text = _AT_TEXT.sub("", text)
+        text = speech_text.AT_TEXT.sub("", text)
 
     if cfg.cleanup_markdown:
         text = speech_text.clean_format(text)
@@ -702,7 +621,7 @@ class TTSLengthGate(Star):
         event.set_extra(_SEGMENTS_KEY, ())
         if getattr(run_context, "run_end_reason", None) != "completed" or response is None:
             return
-        if _first_reply(event) or _VERBATIM.search(getattr(event, "message_str", "") or ""):
+        if _first_reply(event) or agent_speech.VERBATIM.search(getattr(event, "message_str", "") or ""):
             return
         try:
             conf = self.context.get_config(umo=event.unified_msg_origin)
@@ -711,11 +630,11 @@ class TTSLengthGate(Star):
                 return
             if settings.get("buffer_intermediate_messages") is not True:
                 return
-            segments = _agent_segments(getattr(run_context, "messages", None) or ())
-            final = getattr(response, "completion_text", None)
-            if not segments or not isinstance(final, str):
-                return
-            if hashlib.sha256(final.encode()).digest() == segments[-1]:
+            segments = agent_speech.confirmed_segments(
+                getattr(run_context, "messages", None) or (),
+                getattr(response, "completion_text", None),
+            )
+            if segments:
                 event.set_extra(_SEGMENTS_KEY, segments)
         except Exception as exc:
             logger.debug(f"[tts_ondemand] 无法核对 Agent 回复，沿用全部朗读：{type(exc).__name__}")

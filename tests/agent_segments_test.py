@@ -320,7 +320,7 @@ def test_tool_response_must_match_the_call(speech):
 )
 def test_preserve_protected_segments(protected):
     parts = [protected, protected, B]
-    fingerprint = voice._agent_segments(agent_context(parts).messages)
+    fingerprint = voice.agent_speech.segments_for_turn(agent_context(parts).messages)
     assert voice._speech_candidate([C.Plain(x) for x in parts], fingerprint) == "".join(
         parts
     )
@@ -328,7 +328,7 @@ def test_preserve_protected_segments(protected):
 
 def test_code_fence_crosses_component_boundaries():
     parts = ["```text\n", A, A, "\n```"]
-    fingerprint = voice._agent_segments(agent_context(parts).messages)
+    fingerprint = voice.agent_speech.segments_for_turn(agent_context(parts).messages)
     candidate = voice._speech_candidate([C.Plain(x) for x in parts], fingerprint)
     assert candidate is None or candidate == "".join(parts)
 
