@@ -26,11 +26,12 @@ except ModuleNotFoundError as exc:
     SessionServiceManager = None  # AstrBot 4.30 将会话开关并入生效配置
 
 if __package__:
-    from . import emotion_rules, speech_text, tts_config, voice_intent
+    from . import diagnostics, emotion_rules, speech_text, tts_config, voice_intent
     from .tts_config import Settings, SettingsReader
     from .voice_memory import VoiceMemory
 else:  # 单文件加载入口（例如离线测试）
     import emotion_rules
+    import diagnostics
     import speech_text
     import tts_config
     import voice_intent
@@ -171,6 +172,7 @@ _OD_STATE_KEY = "_tts_by_length_on_demand"  # 事件上记录“本轮用户点�
 _TEXT_ONLY_KEY = "_tts_ondemand_text_only"
 _SESSION_KEY = "_tts_ondemand_session_enabled"
 _PENDING_VOICE = "_tts_ondemand_pending_voice"
+_DECISION_TIMEOUT = 3.0
 _OD_DECISION_LOCK = "_tts_ondemand_decision_lock"
 _OD_DECISION_KEY = "_tts_by_length_od_decision"  # 判断模型的结论缓存，避免同一轮重复调用
 
@@ -388,33 +390,6 @@ def _resolve_data_dir() -> Path:
         return Path("data") / "plugin_data" / _PLUGIN_NAME
 
 
-def _translation_reason(exc: Exception) -> str:
-    """仅输出预定义分类。服务商异常可能含完整原文、凭据或响应体。"""
-    if isinstance(exc, asyncio.TimeoutError):
-        return "timeout"
-    if isinstance(exc, _TranslationRejected):
-        return exc.reason
-    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-    if isinstance(status, int) and 400 <= status < 600:
-        return f"http_{status}"
-    message = str(exc).lower()
-    if "gemini platform" in message and ("safety" in message or "policy" in message):
-        return "provider_filtered"
-    if "candidates is empty" in message or type(exc).__name__ == "EmptyModelOutputError":
-        return "empty_response"
-    if "recitation" in message:
-        return "recitation"
-    if "rate limit" in message:
-        return "rate_or_key"
-    return "provider_error"
-
-
-class _TranslationRejected(ValueError):
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
-
-
 class TTSLengthGate(Star):
     """按回复长度决定是否转语音：短文本走 TTS，长文本直接发文字。
 
@@ -457,7 +432,7 @@ class TTSLengthGate(Star):
     async def _translate_line(self, provider_id: str, text: str, cfg: Settings) -> str:
         language = cfg.anchor_language
         if language not in ("日语", "英语"):
-            raise _TranslationRejected("unsupported_target")
+            raise diagnostics.TranslationRejected("unsupported_target")
         tags = []
 
         def mask(match):
@@ -479,19 +454,19 @@ class TTSLengthGate(Star):
         )
         line = (reply.completion_text or "").strip()
         if not line or len(line) > min(2000, 60 + 7 * len(text)):
-            raise _TranslationRejected("empty_or_oversized_translation")
+            raise diagnostics.TranslationRejected("empty_or_oversized_translation")
         markers = re.findall(r"\[\[T\d+\]\]", line)
         if markers != [f"[[T{i+1}]]" for i in range(len(tags))]:
-            raise _TranslationRejected("changed_markers")
+            raise diagnostics.TranslationRejected("changed_markers")
         plain = re.sub(r"\[\[T\d+\]\]", "", line)
         if (re.search(r"[<>`\[\]]|https?://|^(?:translation|english|japanese|翻訳|訳文)\s*[:：]", plain, re.I)
                 or emotion_rules.has_voice_markup(plain)):
-            raise _TranslationRejected("unexpected_markup")
+            raise diagnostics.TranslationRejected("unexpected_markup")
         if language == "英语":
             if not re.search(r"[a-zA-Z]", plain) or re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", plain):
-                raise _TranslationRejected("expected_english")
+                raise diagnostics.TranslationRejected("expected_english")
         elif not re.search(r"[ぁ-ゖァ-ヺ]", plain):
-            raise _TranslationRejected("expected_japanese")
+            raise diagnostics.TranslationRejected("expected_japanese")
         for marker, tag in zip(markers, tags):
             line = line.replace(marker, tag)
         return _SPACES.sub(" ", line).strip()
@@ -522,11 +497,9 @@ class TTSLengthGate(Star):
             try:
                 spoken = await asyncio.wait_for(translate(), timeout=cfg.anchor_timeout or None)
             except Exception as exc:
-                logger.warning(
-                    f"[tts_ondemand] {cfg.anchor_language}翻译失败，保留原文：{type(exc).__name__}，"
-                    f"阶段原因 {_translation_reason(exc)}，提供商 {provider_id or '当前会话'}，耗时 {time.monotonic() - started:.3f}s，"
-                    f"时限 {cfg.anchor_timeout:g}s（0 不限）"
-                )
+                logger.warning(diagnostics.translation_failure(
+                    exc, cfg.anchor_language, provider_id, time.monotonic() - started, cfg.anchor_timeout
+                ))
                 return None
             logger.debug(
                 f"[tts_ondemand] {cfg.anchor_language}翻译完成，提供商 {provider_id}，"
@@ -811,7 +784,7 @@ class TTSLengthGate(Star):
             call = decision.choose(
                 question, criteria, state=state, provider_id=cfg.emo_judge_provider or None,
             )
-            answer = await asyncio.wait_for(call, timeout=3.0)
+            answer = await asyncio.wait_for(call, timeout=_DECISION_TIMEOUT)
             result = emotion_rules.resolve(
                 getattr(answer, "choice", ""), getattr(answer, "probability", None), cfg
             )
@@ -826,10 +799,7 @@ class TTSLengthGate(Star):
             )
             return result.selected
         except Exception as exc:  # noqa: BLE001  情绪判断失败不影响出音
-            logger.warning(
-                f"[tts_ondemand] 情绪判断失败，沿用提供商配置：{type(exc).__name__}，"
-                f"耗时 {time.monotonic() - started:.3f}s，时限 3s"
-            )
+            logger.warning(diagnostics.emotion_failure(exc, time.monotonic() - started, _DECISION_TIMEOUT))
             return ""
 
     # ---------- 内置 TTS 冲突告警 ----------
@@ -1022,11 +992,9 @@ class TTSLengthGate(Star):
                     timeout=cfg.tts_timeout or None,
                 )
             except Exception as exc:
-                logger.warning(
-                    f"[tts_ondemand] TTS 合成失败，保留原文：{type(exc).__name__}，"
-                    f"提供商 {ptype}，耗时 {time.monotonic() - started:.3f}s，"
-                    f"时限 {cfg.tts_timeout:g}s（0 不限）"
-                )
+                logger.warning(diagnostics.synthesis_failure(
+                    exc, ptype, time.monotonic() - started, cfg.tts_timeout
+                ))
                 return False
             logger.debug(f"[tts_ondemand] TTS 合成返回，耗时 {time.monotonic() - started:.3f}s")
             if not path or not Path(path).is_file() or Path(path).stat().st_size == 0:
@@ -1219,7 +1187,7 @@ class TTSLengthGate(Star):
                 provider_id=cfg.od_decision_provider or None,
                 default=None,
             )
-            result = bool(await asyncio.wait_for(call, timeout=3.0))
+            result = bool(await asyncio.wait_for(call, timeout=_DECISION_TIMEOUT))
             logger.debug(f"[tts_ondemand] 语音意图判断={result}，耗时 {time.monotonic() - started:.3f}s")
             return result
         except Exception as exc:

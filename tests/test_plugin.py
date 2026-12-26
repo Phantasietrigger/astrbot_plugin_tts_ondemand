@@ -939,7 +939,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             await self.process(Event(reply="PRIVATE"))
         self.assertIn("provider_filtered", str(log.warning.call_args_list))
         self.assertNotIn("PRIVATE", str(log.warning.call_args_list))
-        self.assertEqual(p._translation_reason(Exception("SECRET")), "provider_error")
+        self.assertEqual(p.diagnostics.translation_reason(Exception("SECRET")), "provider_error")
         self.provider.get_audio.assert_not_awaited()
 
     def test_memory_isolation_and_match(self):

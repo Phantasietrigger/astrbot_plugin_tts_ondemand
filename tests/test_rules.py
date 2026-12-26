@@ -4,6 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
+import diagnostics
 import emotion_rules
 import voice_intent
 from tts_config import SettingsReader, capture_segments
@@ -96,3 +97,25 @@ class EmotionTests(unittest.TestCase):
         question, _, state = emotion_rules.decision_request("好", "  今晚   " + "啊" * 350, "群聊")
         self.assertNotEqual(question, emotion_rules.QUESTION)
         self.assertEqual(state, {"text": "好", "scene": "群聊", "user_message": "今晚 " + "啊" * 297})
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_failures_do_not_echo_provider_payload(self):
+        exc = ValueError("SECRET rate limit")
+        logs = (
+            diagnostics.translation_failure(exc, "英语", "tts-only", 1.23, 30),
+            diagnostics.synthesis_failure(exc, "provider", 1.23, 10),
+            diagnostics.emotion_failure(exc, 1.23, 3),
+        )
+        self.assertIn("rate_or_key", logs[0])
+        for log in logs:
+            self.assertNotIn("SECRET", log)
+            self.assertIn("1.230s", log)
+            self.assertIn("ValueError", log)
+
+    def test_provider_status_and_rejected_translation(self):
+        exc = RuntimeError("SECRET")
+        exc.status_code = 429
+        self.assertEqual(diagnostics.translation_reason(exc), "http_429")
+        invalid = diagnostics.TranslationRejected("changed_markers")
+        self.assertEqual(diagnostics.translation_reason(invalid), "changed_markers")
