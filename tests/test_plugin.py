@@ -196,13 +196,41 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         e = Event()
         await self.g.gate_tts(e)
         self.assertFalse(self.g.memory.dirty)
+        await e.send(e.result)
         e.reply("已替换")
         await self.g.remember_sent_voice(e)
         self.assertFalse(self.g.memory.dirty)
         await self.g.gate_tts(e)
+        await e.send(message=e.result)
         await self.g.remember_sent_voice(e)
         await self.g.remember_sent_voice(e)
         self.assertEqual(len(self.g.memory.recent(p._chat_key(e), 5, 60)), 1)
+
+    async def test_memory_requires_observed_record_even_without_caption(self):
+        for case in ("no_send", "removed", "unobservable", "false", "cancelled"):
+            with self.subTest(case=case):
+                e = Event()
+                if case == "unobservable":
+                    e.send = None
+                elif case == "false":
+                    e.send = AsyncMock(return_value=False)
+                elif case == "cancelled":
+                    e.send = AsyncMock(side_effect=asyncio.CancelledError)
+                original = e.send
+                await self.g.gate_tts(e)
+                if case == "removed":
+                    e.result.chain = [Comp.Plain(text="替代文字")]
+                    await e.send(e.result)
+                elif case == "false":
+                    self.assertIs(await e.send(e.result), False)
+                elif case == "cancelled":
+                    with self.assertRaises(asyncio.CancelledError):
+                        await e.send(e.result)
+                    self.assertIs(e.send, original)
+                    self.assertIsNone(e.get_extra(p._PENDING_VOICE))
+                await self.g.remember_sent_voice(e)
+                self.assertEqual(e.send, original)
+                self.assertFalse(self.g.memory.dirty)
 
     def test_defaults_and_old_config(self):
         defaults = self.g._settings()
@@ -961,12 +989,13 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires AstrBot RespondStage")
     async def test_actual_respond_stage_mixed_partial_failure(self):
         from astrbot.core.pipeline.respond import stage
-        self.config.update(keep_text=True)
         r = object.__new__(stage.RespondStage)
         r.platform_settings = {}
         r.is_seg_reply_required = lambda event: False
-        for success in (False, True):
+        for late, success in ((False, False), (True, False), (True, True), (False, True)):
+            self.config.update(keep_text=not late)
             e = Event(reply="明天十点见")
+            e.get_sender_id = lambda: f"test-{late}-{success}"
             e.get_sender_name = lambda: "test"
             e._outline_chain = lambda chain: "test"
             sent = []
@@ -982,6 +1011,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 return False
             e.send = send
             await self.g.gate_tts(e)
+            if late:
+                # 框架或后续插件可以在装饰钩子之后再加入文字。
+                self.assertEqual(len(e.result.chain), 1)
+                e.result.chain.insert(0, Comp.Plain(text="后加的文字"))
             with patch.object(stage, "call_event_hook", new=hook), patch.object(stage, "logger", Mock()):
                 await r.process(e)
             self.assertIn("caption", sent)

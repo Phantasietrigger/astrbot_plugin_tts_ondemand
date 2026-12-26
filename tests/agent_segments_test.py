@@ -99,6 +99,7 @@ def speech(tmp_path, monkeypatch):
         set_extra=extra.__setitem__,
         get_result=lambda: event.result,
         clear_result=lambda: setattr(event, "result", None),
+        send=AsyncMock(return_value=None),
     )
     gate._set_on_demand_flag(event, True)
     return gate, event, config["provider_settings"]
@@ -116,6 +117,8 @@ async def speak(gate, event, chain):
         chain=chain, result_content_type=ResultContentType.LLM_RESULT
     )
     await gate.gate_tts(event)
+    if event.result and event.result.chain:
+        await event.send(event.result)
     await gate.remember_sent_voice(event)
     return event.result.chain if event.result else []
 

@@ -785,20 +785,15 @@ class TTSLengthGate(Star):
     @staticmethod
     def _track_voice(event, result, voice, spoken):
         """AstrBot 分开发送 Record 和字幕，任一成功都会触发 after_message_sent。"""
-        pending = event.get_extra(_PENDING_VOICE)
-        if pending:
-            pending.restore()
-        pending = _PendingVoice(result, spoken)
-        event.set_extra(_PENDING_VOICE, pending)
-        # 仅有语音时，框架的 sent_any 已足够。混合链要额外核对具体的发送调用。
-        if len(result.chain) == 1:
-            pending.accepted = True
-            return
+        previous_pending = event.get_extra(_PENDING_VOICE)
+        if previous_pending is not None:
+            previous_pending.restore()
+            event.set_extra(_PENDING_VOICE, None)
+        # 后续装饰阶段还可能追加文字。即使当前只有一条语音，也必须核对实际发送。
         send = getattr(event, "send", None)
-        if not callable(send):
+        if not callable(send) or not hasattr(event, "__dict__"):
             return
-        if not hasattr(event, "__dict__"):
-            return
+        pending = _PendingVoice(result, spoken)
         local = vars(event)
         had_local = "send" in local
         previous = local.get("send")
@@ -820,13 +815,22 @@ class TTSLengthGate(Star):
                 return reply
             finally:
                 restore()
+                # 发送失败或被取消时，框架可能不会再调用发送后钩子。
+                if not pending.accepted and event.get_extra(_PENDING_VOICE) is pending:
+                    event.set_extra(_PENDING_VOICE, None)
 
-        # 只观察本事件，不改平台类，也不接管发送。无法观察时保守跳过混合链记忆。
+        # 只观察本事件。无法确认目标语音是否发送时，保守跳过记忆。
         try:
             event.send = observed
-            pending.restore = restore
         except (AttributeError, TypeError):
-            logger.debug("[tts_ondemand] 无法核对混合消息的语音发送状态，跳过记忆")
+            logger.debug("[tts_ondemand] 无法核对语音发送状态，跳过记忆")
+            return
+        pending.restore = restore
+        try:
+            event.set_extra(_PENDING_VOICE, pending)
+        except Exception:
+            restore()
+            raise
 
     @filter.after_message_sent()
     async def remember_sent_voice(self, event: AstrMessageEvent):
