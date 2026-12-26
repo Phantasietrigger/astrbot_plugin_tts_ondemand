@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
@@ -346,15 +346,16 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.lang_boost, "auto")
         self.provider.get_audio.assert_not_awaited()
 
-    @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires aiohttp and AstrBot")
-    async def test_minimax_loopback(self):
+    async def _setup_minimax_loopback(self):
         from aiohttp import web
 
         requests = []
 
         async def tts(request):
-            requests.append(await request.json())
-            return web.json_response({"base_resp": {"status_code": 0}, "data": {"audio": "010203"}})
+            body = await request.json()
+            requests.append(body)
+            audio = body["text"].encode().hex()
+            return web.json_response({"base_resp": {"status_code": 0}, "data": {"audio": audio}})
 
         app = web.Application()
         app.router.add_post("/speak", tts)
@@ -369,13 +370,52 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.provider.model_name = "speech-2.8-hd"
         self.provider.audio_setting = {"format": "wav"}
         self.provider.voice_setting = {"voice_id": "local"}
-        with patch("astrbot.core.utils.astrbot_path.get_astrbot_temp_path", return_value=self.root):
+        self.enterContext(patch("astrbot.core.utils.astrbot_path.get_astrbot_temp_path", return_value=self.root))
+        return requests
+
+    @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires aiohttp and AstrBot")
+    async def test_minimax_loopback_isolates_concurrent_files(self):
+        requests = await self._setup_minimax_loopback()
+        # 即使在同一毫秒且旧的随机后缀相同，也不能复用尚在等待发送的文件。
+        with (
+            patch("time.time", return_value=1700000000.0),
+            patch("random.randint", return_value=200),
+        ):
             e = Event(reply="（笑）你好")
             await self.process(e)
+            first = Path(e.result.chain[0].path)
+            others = await asyncio.gather(*(
+                self.g._synth.minimax_direct(self.provider, text, "happy", 3)
+                for text in ("第二条", "第三条")
+            ))
         self.assertEqual(requests[0]["voice_setting"]["emotion"], "happy")
         self.assertEqual(requests[0]["text"], "你好")
-        self.assertEqual(Path(e.result.chain[0].path).read_bytes(), b"\x01\x02\x03")
+        paths = [first, *map(Path, others)]
+        self.assertEqual(len(set(paths)), 3)
+        for path, text in zip(paths, ("你好", "第二条", "第三条")):
+            self.assertEqual(path.suffix, ".wav")
+            self.assertEqual(path.read_bytes(), text.encode())
         self.provider.get_audio.assert_not_awaited()
+
+    @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires aiohttp and AstrBot")
+    async def test_minimax_partial_write_cleanup_and_fallback(self):
+        await self._setup_minimax_loopback()
+        create = tempfile.NamedTemporaryFile
+        created = []
+
+        @contextmanager
+        def fail_after_first_byte(**kwargs):
+            with create(**kwargs) as partial:
+                created.append(Path(partial.name))
+                partial.write(b"x")
+                yield NS(name=partial.name, write=Mock(side_effect=OSError("disk full")))
+
+        with patch.object(tempfile, "NamedTemporaryFile", fail_after_first_byte):
+            path = await self.g._synth.synthesize(self.provider, "测试", 3, "happy", "关闭")
+        self.assertEqual(len(created), 1)
+        self.assertFalse(created[0].exists())
+        self.provider.get_audio.assert_awaited_once_with("测试")
+        self.assertEqual(Path(path).read_bytes(), b"fake audio")
 
     async def test_distinct_urls_and_numbers(self):
         e = Event()

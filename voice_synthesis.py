@@ -3,9 +3,7 @@
 import asyncio
 import json
 import os
-import random
 import tempfile
-import time
 from copy import copy
 
 import aiohttp
@@ -132,16 +130,24 @@ class Synthesizer:
             temp_dir = str(get_astrbot_temp_path())
         except Exception:  # noqa: BLE001
             temp_dir = tempfile.gettempdir()
-        os.makedirs(temp_dir, exist_ok=True)
-        path = os.path.join(
-            temp_dir,
-            f"minimax_tts_emo_{int(time.time() * 1000)}_{random.randint(100, 999)}.{fmt}",
-        )
+        # 独占创建，避免并发请求覆盖尚未被适配器读取的音频。
+        path = None
         try:
-            with open(path, "wb") as fh:
+            os.makedirs(temp_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=temp_dir, prefix="minimax_tts_emo_", suffix=f".{fmt}", delete=False
+            ) as fh:
+                path = fh.name
                 fh.write(audio_bytes)
         except OSError as exc:
-            self._logger.warning(f"[tts_ondemand] 写入语音文件失败: {exc}")
+            if path is not None:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_error:
+                    self._logger.warning(f"[tts_ondemand] 清理未写完的语音文件失败: {type(cleanup_error).__name__}")
+            self._logger.warning(f"[tts_ondemand] 写入语音文件失败: {type(exc).__name__}")
             return None
         self._logger.info(f"[tts_ondemand] MiniMax 情绪合成成功：{emotion}，{len(text)} 字")
         return path
