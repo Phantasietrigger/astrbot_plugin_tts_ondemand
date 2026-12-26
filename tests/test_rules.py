@@ -136,6 +136,6 @@ class TranslationTests(unittest.TestCase):
         first = voice_translation.prepare("好耶(laughs)", "日语")
         second = voice_translation.prepare("好", "日语")
         self.assertEqual(voice_translation.validate(second, "いいよ"), "いいよ")
-        self.assertEqual(voice_translation.validate(first, "やった[[T1]]"), "やった(laughs)")
+        self.assertEqual(voice_translation.validate(first, "やった"), "やった(laughs)")
         with self.assertRaisesRegex(diagnostics.TranslationRejected, "expected_japanese"):
             voice_translation.validate(second, "Okay")
