@@ -46,6 +46,12 @@
     "_special": "select_provider",
     "hint": "留空使用当前会话对话模型。仅发送待译台词，不附聊天历史；每条待合成语音增加一次模型调用。"
   },
+  "anchor_timeout": {
+    "type": "float",
+    "description": "【多语言锚定】翻译超时（秒）",
+    "default": 30.0,
+    "hint": "独立于语音合成时限。翻译失败或超时保留原文。0 表示插件不限时。"
+  },
   "filter_url": {
     "description": "朗读时过滤链接",
     "type": "bool",
@@ -67,7 +73,7 @@
     "description": "含代码块时不转语音",
     "type": "bool",
     "default": true,
-    "hint": "回复里有 ``` 代码块时整条发文字。关闭后会把代码块去掉，只读剩下的文字。"
+    "hint": "支持反引号、波浪号代码围栏及未闭合的代码块。关闭后会把代码块去掉，只读剩下的文字。"
   },
   "skip_if_at": {
     "description": "含 @ 时不转语音",
@@ -109,6 +115,13 @@
     "type": "bool",
     "default": false
   },
+  "agent_speech_mode": {
+    "description": "【Agent 语音】合并中间回复时的朗读方式",
+    "type": "string",
+    "default": "all",
+    "options": ["all", "dedupe", "final"],
+    "hint": "all 全部朗读（默认）｜dedupe 合并相邻重复片段｜final 仅朗读最终回复。仅适用于非流式且已合并中间消息的 Agent。final 会省略中间步骤里的信息，建议同时开启保留文字。无法核对边界时仍全部朗读。"
+  },
   "dedupe_same_event": {
     "description": "同一轮对话里重复的回复怎么处理",
     "type": "string",
@@ -130,7 +143,7 @@
     "description": "跳过的平台名",
     "type": "list",
     "default": [],
-    "hint": "例如 webchat、telegram；这些平台上不做判断，保持原样。"
+    "hint": "例如 webchat、telegram；这些平台不做语音判断或合成，仍遵循文字标签清理开关。"
   },
   "voice_memory": {
     "description": "【语音记忆】记录发出的语音内容",
@@ -244,7 +257,7 @@
       "\\bvoice (?:message|reply|note)\\b",
       "\\btts\\b"
     ],
-    "hint": "命中任意一条就判定为用户要求语音。不需要写 ^ $，插件用 search 匹配。可以按自己的说话习惯增删。"
+    "hint": "命中后视为语音候选，明确拒绝优先。开启正则复核时由判断模型确认。使用 search 匹配，可自定义。"
   },
   "on_demand_exclude": {
     "description": "【按需语音】否定说法（正则）",
@@ -276,10 +289,16 @@
     "hint": "用户引用一条消息、只说了「把这条读一下」时，把被引用的内容直接写进提示词，让大模型原样朗读。"
   },
   "on_demand_use_decision": {
-    "description": "【按需语音】用判断模型兜底识别自然语言",
+    "description": "【按需语音】用判断模型识别自然语言",
     "type": "bool",
     "default": true,
-    "hint": "正则没命中、但消息里有「声音/说话/念/唱」等线索时，调用 AstrBot 的「判断模型」再确认一次。判断模型很便宜、约 0.3 秒，不占用主对话模型的 Token；关掉则只认正则。"
+    "hint": "有声音、说话等线索的短消息可交给判断模型兜底。可另开正则复核。关闭后仅使用本地规则。"
+  },
+  "on_demand_verify_regex": {
+    "description": "【按需语音】正则命中后用判断模型复核",
+    "type": "bool",
+    "default": false,
+    "hint": "需启用自然语言判断。向判断服务发送本轮触发消息（最多 300 字，不附引用链或历史）。否定结果不强制语音，明确拒绝始终只发文字。超时或无模型时按本地规则处理。"
   },
   "on_demand_decision_threshold": {
     "description": "【按需语音】判断模型阈值",
@@ -352,7 +371,7 @@
     "description": "【MiniMax 情绪】用判断模型识别情绪",
     "type": "bool",
     "default": false,
-    "hint": "关键词没识别到时，再用判断模型选情绪。会多一次约 0.3 秒的调用；追求自然可以开，追求最快就关。"
+    "hint": "仅在确定准备合成 MiniMax 语音后调用。模型可选 auto，判断失败或超过 3 秒时沿用提供商设置。"
   },
   "minimax_emotion_judge_provider": {
     "description": "【MiniMax 情绪】指定情绪判断模型（可选）",
@@ -360,11 +379,29 @@
     "default": "",
     "hint": "留空时使用 AstrBot 当前的默认判断模型，一般保持留空即可。需要指定时，在「服务商」页面找到判断模型的 ID 填入。"
   },
+  "minimax_emotion_context": {
+    "description": "【MiniMax 情绪】结合本轮用户消息",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后向情绪判断模型额外发送触发回复的用户消息（最多 300 字）及可用的群聊或私聊标记。不读取历史消息。"
+  },
+  "minimax_emotion_judge_first": {
+    "description": "【MiniMax 情绪】判断模型优先",
+    "type": "bool",
+    "default": true,
+    "hint": "启用情绪判断模型后跳过关键词和括号动作的情绪推断，保留 [sad] 等方括号控制标签。关闭时兼容关键词优先。"
+  },
+  "minimax_emotion_auto": {
+    "description": "【MiniMax 情绪】交给 Auto 的情绪",
+    "type": "list",
+    "default": [],
+    "hint": "每行一个英文情绪名，如 angry 或 calm。关键词或判断模型选中这些情绪时改用 Auto。留空不限制，不影响显式标记。"
+  },
   "disgusted_min_probability": {
-    "description": "【MiniMax 情绪】disgusted（厌恶）的置信度门槛",
+    "description": "【MiniMax 情绪】disgusted（厌恶）的选项概率门槛",
     "type": "float",
     "default": 0.8,
-    "hint": "判断模型选中 disgusted 时，概率低于该值就改用 angry。调高（如 0.9）更严格，几乎只在真正“恶心/想吐”时才用厌恶语气。"
+    "hint": "判断模型选中 disgusted 时，概率低于该值就改用 Auto。调高（如 0.9）更严格，几乎只在真正“恶心/想吐”时才用厌恶语气。"
   },
   "disgusted_keywords": {
     "description": "【MiniMax 情绪】允许触发厌恶的强反感词",

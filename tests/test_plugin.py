@@ -42,7 +42,7 @@ def load_plugin():
             return lambda f: f
 
         api.star.Star = Star
-        api.event.filter = NS(on_llm_request=hook, on_decorating_result=hook, after_message_sent=hook)
+        api.event.filter = NS(on_llm_request=hook, on_agent_done=hook, on_decorating_result=hook, after_message_sent=hook)
         comp = api.message_components
         for name in ("Plain", "Record", "Reply", "At", "AtAll"):
             setattr(comp, name, type(name, (NS,), {}))
@@ -73,6 +73,9 @@ class Event:
         self.get_extra = extra.get
         self.set_extra = extra.__setitem__
         self.reply(reply)
+
+    async def send(self, message):
+        pass
 
     def reply(self, text):
         if os.getenv("REAL_ASTRBOT"):
@@ -125,8 +128,69 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         req = NS(prompt=event.message_str, system_prompt="system")
         await self.g.detect_on_demand(event, req)
         await self.g.gate_tts(event)
+        if event.result:
+            await event.send(event.result)
         await self.g.remember_sent_voice(event)
         return req
+
+    async def agent_event(self, mode, parts, *, user="帮我查一下", final=None, broken=False):
+        self.config.update(agent_speech_mode=mode)
+        settings = {"streaming_response": False, "buffer_intermediate_messages": True}
+        self.ctx.get_config = Mock(return_value={"provider_settings": settings})
+        if broken:
+            self.ctx.get_config.side_effect = RuntimeError()
+        e = Event(user)
+        e.result.chain = [Comp.Plain(text=t) for t in parts]
+        messages = [NS(role="user")]
+        for i, t in enumerate(parts):
+            calls = [NS(id=str(i))] if i < len(parts) - 1 else []
+            messages.append(NS(role="assistant", tool_calls=calls, content=[NS(type="text", text=t)]))
+            if calls:
+                messages.append(NS(role="tool", tool_call_id=str(i)))
+        await self.g.remember_merged_segments(
+            e, NS(messages=messages, run_end_reason="completed"),
+            NS(completion_text=parts[-1] if final is None else final),
+        )
+        return e
+
+    async def test_agent_modes_and_fallback(self):
+        parts = ["我查查。", "我查查。", "找到了！"]
+        raw = "".join(parts)
+        for mode, opts, expected in [
+            ("all", {}, raw), ("dedupe", {}, parts[0] + parts[2]),
+            ("final", {}, parts[2]), ("invalid", {}, raw),
+            ("final", {"user": "逐字朗读"}, raw), ("final", {"final": "不同"}, raw),
+            ("final", {"broken": True}, raw),
+        ]:
+            with self.subTest(mode=mode, opts=opts):
+                e = await self.agent_event(mode, parts, **opts)
+                self.provider.get_audio.reset_mock()
+                await self.g.gate_tts(e)
+                self.provider.get_audio.assert_awaited_once_with(expected)
+
+    async def test_agent_final_translation_judge_subtitles_and_memory(self):
+        self.enable_judge(anchor_language="英语", anchor_provider="mock", keep_text=True,
+                          minimax_emotion_judge_first=True)
+        self.ctx.llm_generate.return_value = NS(completion_text="Found it!")
+        e = await self.agent_event("final", ["我先搜搜。", "换个地方查。", "找到了！"])
+        await self.process(e)
+        self.assertEqual(self.ctx.llm_generate.await_args.kwargs["prompt"], "找到了！")
+        self.assertEqual(self.ctx.decision.choose.await_args.kwargs["state"]["text"], "找到了！")
+        self.provider.get_audio.assert_awaited_once_with("Found it!")
+        self.assertEqual(e.result.chain[0].text, "我先搜搜。换个地方查。找到了！")
+        self.assertEqual(self.g.memory.recent(p._chat_key(e), 1, 60)[0].text, "Found it!")
+
+    async def test_agent_final_failure_and_limits(self):
+        self.config.update(max_chars=4)
+        e = await self.agent_event("final", ["我再去搜索一次。", "已找到"])
+        self.provider.get_audio.return_value = None
+        await self.g.gate_tts(e)
+        self.provider.get_audio.assert_awaited_once_with("已找到")
+        self.assertEqual(p._plain_text(e.result.chain), "我再去搜索一次。已找到")
+        self.provider.get_audio.reset_mock()
+        e = await self.agent_event("final", ["过渡", "这条超过了上限"])
+        await self.g.gate_tts(e)
+        self.provider.get_audio.assert_not_awaited()
 
     async def test_memory_requires_matching_send_hook(self):
         e = Event()
@@ -356,6 +420,257 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.g.gate_tts(e)
         self.assertIsInstance(e.result.chain[0], Comp.Record)
 
+    def enable_judge(self, **options):
+        self.provider.meta = lambda: NS(type="minimax_tts_api")
+        self.provider.voice_setting = {"emotion": "happy", "voice_id": "test"}
+        self.provider.lang_boost = "auto"
+        self.config.update(minimax_emotion_judge=True, **options)
+        self.ctx.decision.choose.return_value = NS(choice="auto", probability=0.99)
+        self.g._minimax_direct = AsyncMock(return_value=str(self.audio))
+
+    async def test_upgrade_defaults_and_priority(self):
+        self.enable_judge()
+        for key in ("minimax_emotion_context", "minimax_emotion_judge_first",
+                    "minimax_emotion_auto", "anchor_timeout"):
+            self.config.pop(key)
+        self.assertEqual(self.g._settings().anchor_timeout, 30)
+        self.assertTrue(self.g._settings().emo_judge_first)
+        self.config["minimax_emotion_judge_first"] = False
+        await self.process(Event(reply="居然赢了"))
+        self.assertEqual(self.g._minimax_direct.await_args.args[2], "surprised")
+        self.ctx.decision.choose.assert_not_awaited()
+        await self.process(Event("私密消息", "好的"))
+        args = self.ctx.decision.choose.await_args
+        self.assertIn("auto", args.args[1])
+        self.assertEqual(args.kwargs["state"], {"text": "好的"})
+        self.config.update(minimax_emotion_judge_first=True, minimax_emotion_auto=["sad"])
+        await self.process(Event(reply="[sad]居然赢了"))
+        self.assertEqual(self.g._minimax_direct.await_args.args[2], "sad")
+        self.ctx.decision.choose.assert_awaited_once()
+
+    async def test_judge_first_switch_respects_disabled_features(self):
+        self.enable_judge(minimax_emotion_judge_first=True, minimax_emotion_context=True)
+        self.config["minimax_emotion"] = False
+        await self.process(Event(reply="好耶"))
+        self.provider.get_audio.assert_awaited_once()
+        self.config.update(minimax_emotion=True, trigger_probability=0)
+        await self.process(Event())
+        self.config.update(minimax_emotion_judge=False, trigger_probability=1)
+        await self.process(Event(reply="好耶"))
+        self.assertEqual(self.g._minimax_direct.await_args.args[2], "happy")
+        self.ctx.decision.choose.assert_not_awaited()
+
+    async def test_context_prompt_only_with_user_text(self):
+        self.enable_judge(minimax_emotion_context=True)
+        e = Event("我又忘了你的生日")
+        e.is_private_chat = lambda: True
+        await self.g._judge_emotion(e, "我以为你会记得。", self.g._settings())
+        call = self.ctx.decision.choose.await_args
+        self.assertIn("不要仅凭感叹号", call.args[0])
+        self.assertIn("期待落空", call.args[1]["sad"])
+        self.assertNotIn(e.message_str, call.args[0])
+        self.assertEqual(call.kwargs["state"]["user_message"], e.message_str)
+        self.assertEqual(list(call.args[1]), list(p._EMO_CRITERIA))
+        for enabled, message in [(False, "保密"), (True, "  ")]:
+            self.config["minimax_emotion_context"] = enabled
+            e.message_str = message
+            await self.g._judge_emotion(e, "好的", self.g._settings())
+            fallback = self.ctx.decision.choose.await_args
+            self.assertEqual(fallback.args, (p._EMO_QUESTION, p._EMO_CRITERIA))
+            self.assertNotIn("user_message", fallback.kwargs["state"])
+
+    async def test_legacy_agent_without_end_reason_uses_full_reply(self):
+        e = await self.agent_event("final", ["先查查。", "找到了。"])
+        self.assertTrue(e.get_extra(p._SEGMENTS_KEY))
+        await self.g.remember_merged_segments(e, NS(messages=[]), NS(completion_text="找到了。"))
+        await self.g.gate_tts(e)
+        self.provider.get_audio.assert_awaited_once_with("先查查。找到了。")
+
+    async def test_context_is_event_local(self):
+        self.enable_judge(minimax_emotion_context=True, minimax_emotion_judge_first=True,
+                          minimax_emotion_judge_provider="decision-test")
+        events = [Event("刚才摔倒了", "居然赢了"), Event("哈" * 400, "居然赢了")]
+        events[0].is_private_chat = lambda: True
+        events[1].is_private_chat = lambda: False
+        await asyncio.gather(*(self.process(e) for e in events))
+        calls = self.ctx.decision.choose.await_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(c.kwargs["provider_id"] == "decision-test" for c in calls))
+        self.assertCountEqual([c.kwargs["state"] for c in calls], [
+            {"text": "居然赢了", "scene": "私聊", "user_message": "刚才摔倒了"},
+            {"text": "居然赢了", "scene": "群聊", "user_message": "哈" * 300},
+        ])
+        self.g._minimax_direct.assert_not_awaited()
+
+    @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires AstrBot decision and TTS adapters")
+    async def test_sdk_auto_choice_and_minimax_body(self):
+        from astrbot.core.provider.decision import DecisionService
+        from astrbot.core.provider.entities import DecisionChoiceAnswer
+        from astrbot.core.provider.sources.minimax_tts_api_source import ProviderMiniMaxTTSAPI
+
+        self.enable_judge(minimax_emotion_context=True)
+        self.ctx.decision = DecisionService(NS())
+
+        async def ask(questions, state, **kwargs):
+            criteria = questions["answer"].criteria
+            selected, = [k for k, v in criteria.items() if "auto" in v]
+            probabilities = {k: float(k == selected) for k in criteria}
+            return {"answer": DecisionChoiceAnswer(selected, 1.0, probabilities, 1.0)}
+
+        self.ctx.decision.ask = ask
+        provider = ProviderMiniMaxTTSAPI({
+            "id": "test", "type": "minimax_tts_api", "model": "speech-2.8-hd",
+            "minimax-voice-emotion": "sad",
+        }, {})
+        self.ctx.get_using_tts_provider_async.return_value = provider
+        bodies = []
+
+        async def capture(instance, text):
+            bodies.append(json.loads(instance._build_tts_stream_body(text)))
+            return str(self.audio)
+
+        with patch.object(ProviderMiniMaxTTSAPI, "get_audio", capture):
+            await self.g.gate_tts(Event())
+            self.config["minimax_emotion_judge"] = False
+            await self.g.gate_tts(Event())
+        self.assertNotIn("emotion", bodies[0]["voice_setting"])
+        self.assertEqual(bodies[1]["voice_setting"]["emotion"], "sad")
+        self.g._minimax_direct.assert_not_awaited()
+
+    async def test_auto_per_request_and_error_fallback(self):
+        self.enable_judge()
+        seen = []
+        audio = str(self.audio)
+
+        class Provider:
+            voice_setting = {"emotion": "angry", "voice_id": "test"}
+            lang_boost = "auto"
+            def meta(self):
+                return NS(type="minimax_tts_api")
+
+            async def get_audio(self, text):
+                seen.append((dict(self.voice_setting), self.lang_boost))
+                return audio
+
+        provider = Provider()
+        self.ctx.get_using_tts_provider_async.return_value = provider
+        self.config.update(anchor_language="英语", anchor_provider="translator")
+        self.ctx.llm_generate.return_value = NS(completion_text="Okay.")
+        self.ctx.decision.choose.side_effect = [
+            NS(choice="AUTO"), asyncio.TimeoutError(), NS(choice="invalid"), NS(choice="neutral")
+        ]
+        for _ in range(4):
+            await self.process(Event())
+        self.assertEqual(seen[0], ({"voice_id": "test"}, "English"))
+        self.assertEqual(seen[1:], [(provider.voice_setting, "English")] * 3)
+        self.assertEqual(provider.voice_setting["emotion"], "angry")
+        self.assertEqual(provider.lang_boost, "auto")
+        self.g._minimax_direct.assert_not_awaited()
+
+    async def test_disgust_fallback_is_explicit_auto(self):
+        self.enable_judge()
+        cfg = self.g._settings()
+        for prob, expected in [(0.0, "auto"), (0.799, "auto"), (0.8, "disgusted"),
+                               (0.99, "disgusted")]:
+            with self.subTest(prob=prob):
+                self.ctx.decision.choose.return_value = NS(
+                    choice="disgusted", probability=prob, confidence=1 - prob
+                )
+                self.assertEqual(await self.g._judge_emotion(Event(), "什么味道？", cfg), expected)
+        self.ctx.decision.choose.return_value = NS(choice="angry", probability=0.45)
+        self.assertEqual(await self.g._judge_emotion(Event(), "请停下", cfg), "angry")
+
+    async def test_auto_overrides_and_disgust_threshold(self):
+        self.enable_judge(minimax_emotion_auto=[" CALM "], minimax_emotion_judge_first=False)
+        self.ctx.decision.choose.return_value = NS(choice="disgusted", probability=0.5)
+        await self.process(Event(reply="晚安"))
+        self.ctx.decision.choose.assert_not_awaited()
+        await self.process(Event())
+        self.g._minimax_direct.assert_not_awaited()
+        self.assertEqual(self.provider.get_audio.await_count, 2)
+        self.ctx.decision.choose.return_value = NS(choice="disgusted", probability=0.8)
+        await self.process(Event())
+        self.assertEqual(self.g._minimax_direct.await_args.args[2], "disgusted")
+
+    async def test_parallel_judge_and_translation(self):
+        self.enable_judge(anchor_language="英语", anchor_provider="translator",
+                          anchor_timeout=0, minimax_emotion_context=True)
+        translating, deciding = asyncio.Event(), asyncio.Event()
+
+        async def translate(**kwargs):
+            translating.set()
+            await deciding.wait()
+            return NS(completion_text="Who is there?")
+
+        async def choose(*args, **kwargs):
+            deciding.set()
+            await translating.wait()
+            return NS(choice="fearful")
+
+        self.ctx.llm_generate.side_effect = translate
+        self.ctx.decision.choose.side_effect = choose
+        await asyncio.wait_for(self.process(Event("门响了", "是谁呀")), 1)
+        self.assertEqual(self.ctx.decision.choose.await_args.kwargs["state"],
+                         {"text": "是谁呀", "user_message": "门响了"})
+        self.assertEqual(self.ctx.llm_generate.await_args.kwargs["contexts"], [])
+        self.assertEqual(self.ctx.llm_generate.await_args.kwargs["prompt"], "是谁呀")
+        self.assertEqual(self.g._minimax_direct.await_args.args[1:3], ("Who is there?", "fearful"))
+
+    async def test_translation_timeout_cancels_judge_and_allows_retry(self):
+        self.enable_judge(anchor_language="英语", anchor_timeout=0.05)
+        self.ctx.get_current_chat_provider_id = AsyncMock(return_value="vertex-test")
+        stopped = asyncio.Event()
+
+        async def block(*args, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        self.ctx.decision.choose.side_effect = block
+
+        async def slow(**kwargs):
+            await asyncio.Event().wait()
+
+        self.ctx.llm_generate.side_effect = slow
+        e = Event("用户上文", "原文内容")
+        with patch.object(p, "logger") as log:
+            await self.process(e)
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(e.result.chain[0].text, "原文内容")
+        self.provider.get_audio.assert_not_awaited()
+        warnings = str(log.warning.call_args_list)
+        for word in ("翻译", "vertex-test", "TimeoutError", "0.05s"):
+            self.assertIn(word, warnings)
+        self.assertNotIn("原文内容", warnings)
+        self.assertNotIn("用户上文", warnings)
+        self.ctx.llm_generate.side_effect = self.ctx.decision.choose.side_effect = None
+        self.ctx.llm_generate.return_value = NS(completion_text="Okay.")
+        await self.g.gate_tts(e)
+        self.assertIsInstance(e.result.chain[0], Comp.Record)
+
+    async def test_external_cancellation_drains_both_tasks(self):
+        self.enable_judge(anchor_language="英语", anchor_provider="mock")
+        entered = [asyncio.Event(), asyncio.Event()]
+        exited = set()
+
+        async def block(*args, **kwargs):
+            index = int("prompt" in kwargs)
+            entered[index].set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                exited.add(index)
+
+        self.ctx.llm_generate.side_effect = self.ctx.decision.choose.side_effect = block
+        task = asyncio.create_task(self.g.gate_tts(Event()))
+        await asyncio.wait_for(asyncio.gather(*(e.wait() for e in entered)), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(exited, {0, 1})
+        self.provider.get_audio.assert_not_awaited()
+
     async def test_shared_timeout(self):
         self.config.update(tts_timeout=0.15)
         self.provider.meta = lambda: NS(type="minimax_tts_api")
@@ -432,6 +747,200 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(mem.dirty)
         self.assertFalse(list(self.root.glob("*.tmp")))
         self.assertEqual(p.VoiceMemory(mem.path).load(), 1)
+
+    async def test_refusal_and_discussion_never_force(self):
+        self.config.update(on_demand_verify_regex=True)
+        self.ctx.decision.yes_no.return_value = True
+        for text in ["我现在不方便听语音，发文字给我", "我不是让你发语音",
+                     "这条消息不要转成语音", "打字就行", "别发语音"]:
+            await self.process(Event(text))
+        self.ctx.decision.yes_no.assert_not_awaited()
+        self.provider.get_audio.assert_not_awaited()
+        self.config.update(trigger_probability=0)
+        self.ctx.decision.yes_no.return_value = False
+        for text in ["发语音会扣多少额度？", "你的语音回复速度怎么变慢了？",
+                     "上次你发条语音就卡住了", "用语音回复的功能怎么关闭？"]:
+            with self.subTest(text=text):
+                e = Event(text)
+                self.ctx.decision.yes_no.reset_mock()
+                await self.process(e)
+                await self.process(e)
+                self.ctx.decision.yes_no.assert_awaited_once()
+                self.assertFalse(self.g._on_demand_flag(e))
+        self.provider.get_audio.assert_not_awaited()
+
+    async def test_verified_requests_and_limits(self):
+        self.config.update(on_demand_verify_regex=True, trigger_probability=0)
+        self.ctx.decision.yes_no.return_value = True
+        for text in ["别用文字回复，请发条语音", "用语音告诉我今天吃什么",
+                     "发条语音，朗读这句「别发语音」", "发条语音" + "小" * 500]:
+            self.ctx.decision.yes_no.reset_mock()
+            e = Event(text)
+            await self.process(e)
+            self.ctx.decision.yes_no.assert_awaited_once()
+            state = self.ctx.decision.yes_no.await_args.kwargs["state"]
+            self.assertEqual(list(state), ["user_message"])
+            self.assertLessEqual(len(state["user_message"]), 300)
+            self.assertTrue(self.g._on_demand_flag(e))
+        self.assertEqual(self.provider.get_audio.await_count, 4)
+
+    async def test_concurrent_verification_shares_result(self):
+        self.config.update(on_demand_verify_regex=True)
+        e = Event("发条语音")
+        self.ctx.decision.yes_no.return_value = True
+        reqs = [NS(prompt=e.message_str, system_prompt="") for _ in range(3)]
+        await asyncio.gather(*(self.g.detect_on_demand(e, r) for r in reqs))
+        self.ctx.decision.yes_no.assert_awaited_once()
+        self.assertTrue(all("【本轮语音模式】" in r.system_prompt for r in reqs))
+
+    async def test_default_local_rules_and_privacy(self):
+        self.config.update(trigger_probability=0)
+        for text in ["发语音会扣多少额度？", "上次你发条语音就卡住了", "用语音回复的功能怎么关闭？"]:
+            await self.process(Event(text))
+        self.provider.get_audio.assert_not_awaited()
+        await self.process(Event("发条语音，介绍一下这个功能"))
+        self.provider.get_audio.assert_awaited_once()
+        self.ctx.decision.yes_no.assert_not_awaited()
+        self.config.update(minimax_emotion_context="false", on_demand_verify_regex="false")
+        self.assertFalse(self.g._settings().emo_context)
+        self.assertFalse(self.g._settings().od_verify_regex)
+
+    async def test_verification_timeout_and_no_decision(self):
+        self.config.update(on_demand_verify_regex=True, trigger_probability=0)
+        self.ctx.decision.yes_no.side_effect = asyncio.TimeoutError
+        req = NS(prompt="", system_prompt="")
+        e = Event("发条语音")
+        await self.g.detect_on_demand(e, req)
+        await self.g.detect_on_demand(e, req)
+        self.ctx.decision.yes_no.assert_awaited_once()
+        self.assertTrue(self.g._on_demand_flag(e))
+        for text in ["发语音会扣多少额度？", "你的语音回复速度怎么变慢了？"]:
+            await self.process(Event(text))
+        self.provider.get_audio.assert_not_awaited()
+        self.config.update(on_demand_use_decision=False)
+        self.ctx.decision.yes_no.reset_mock()
+        await self.process(Event("发条语音"))
+        self.ctx.decision.yes_no.assert_not_awaited()
+        self.provider.get_audio.assert_awaited_once()
+        self.config["on_demand_use_decision"] = True
+        self.ctx.decision = None
+        await self.process(Event("请用语音回复"))
+        self.assertEqual(self.provider.get_audio.await_count, 2)
+
+    async def test_emotion_keywords_no_longer_override_judge(self):
+        self.enable_judge()
+        for text in ["我一点也不开心。", "我没生气。", "别担心，我在。", "（哼）我才没有等你呢。"]:
+            self.ctx.decision.choose.reset_mock()
+            await self.process(Event(reply=text))
+            self.ctx.decision.choose.assert_awaited_once()
+        self.g._minimax_direct.assert_not_awaited()
+        await self.process(Event(reply="[sad]我没事"))
+        self.assertEqual(self.g._minimax_direct.await_args.args[2], "sad")
+        self.ctx.decision.choose.reset_mock()
+        self.config.update(trigger_probability=0)
+        await self.process(Event(reply="我没生气"))
+        await self.process(Event("别发语音", "我没生气"))
+        self.ctx.decision.choose.assert_not_awaited()
+
+    def test_markdown_keeps_meaning_and_links(self):
+        cfg = self.g._settings()
+        for raw in ["C# 比 C++ 好学吗？", "1~2 小时，约 2~3 个人", "5 > 3，2*3=6",
+                    "Python >= 3.10", "2*3*4", "你好<#0.5#>呀"]:
+            self.assertEqual(p._prepare(raw, cfg)[0], raw)
+        self.assertEqual(p._prepare("## 这是**重点**，~~删去~~", cfg)[0], "这是重点，删去")
+        text = "看 [页面](https://site.com/Page_(v1)) 和 https://site.com/测试?x=1。"
+        spoken, links, *_ = p._prepare(text, cfg)
+        self.assertEqual(links, ["https://site.com/Page_(v1)", "https://site.com/测试?x=1"])
+        self.assertNotIn("https", spoken)
+        self.assertNotIn(")", spoken)
+        self.assertEqual(p._prepare("看 (https://site.com/Foo_(bar))。", cfg)[1],
+                         ["https://site.com/Foo_(bar)"])
+
+    async def test_code_and_control_tags(self):
+        for raw in ["~~~python\nprint(1)\n~~~", "看这里\n```py\nprint(3)", "用 `[sad]` 控制"]:
+            e = Event(reply=raw)
+            await self.process(e)
+            self.assertEqual(e.result.chain[0].text, raw)
+        self.provider.get_audio.assert_not_awaited()
+        self.config.update(max_chars=2)
+        for text in ["好呀", "[sad]好呀", "(laughs) 好呀"]:
+            await self.process(Event(reply=text))
+        self.assertEqual(self.provider.get_audio.await_count, 3)
+
+    async def test_memory_skip_missing_identity_and_wrong_sender(self):
+        e = Event()
+        e.get_sender_id = lambda: ""
+        await self.process(e)
+        self.assertFalse(self.g.memory.dirty)
+        e.get_sender_id = lambda: "42"
+        e.is_private_chat = lambda: False
+        self.assertEqual(p._chat_key(e), "")
+        e.get_group_id = lambda: "7"
+        e.get_self_id = lambda: "1"
+        e.message_obj = NS(message=[Comp.Reply(id="17", sender_id="2")])
+        rec = self.g.memory.add(p._chat_key(e), "本群记录")
+        self.g.memory.bind(rec, "17")
+        self.assertIsNone(await self.g._quote_note(e, NS(), p._chat_key(e), self.g._settings()))
+
+    async def test_memory_mixed_send_and_cleanup(self):
+        self.config.update(keep_text=True)
+        for success in (False, True):
+            e = Event(reply="发给你")
+            send = AsyncMock(side_effect=None if success else OSError("failed"))
+            e.send = send
+            await self.g.gate_tts(e)
+            record = e.result.chain[-1]
+            if success:
+                await e.send(NS(chain=[record]))
+            else:
+                with self.assertRaises(OSError):
+                    await e.send(NS(chain=[record]))
+            self.assertIs(e.send, send)
+            send.side_effect = None
+            await e.send(NS(chain=[e.result.chain[0]]))
+            await self.g.remember_sent_voice(e)
+            self.assertEqual(len(self.g.memory.recent(p._chat_key(e), 5, 60)), int(success))
+
+    @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires AstrBot RespondStage")
+    async def test_actual_respond_stage_mixed_partial_failure(self):
+        from astrbot.core.pipeline.respond import stage
+        self.config.update(keep_text=True)
+        r = object.__new__(stage.RespondStage)
+        r.platform_settings = {}
+        r.is_seg_reply_required = lambda event: False
+        for success in (False, True):
+            e = Event(reply="明天十点见")
+            e.get_sender_name = lambda: "test"
+            e._outline_chain = lambda chain: "test"
+            sent = []
+            async def send(chain):
+                if any(isinstance(c, Comp.Record) for c in chain.chain):
+                    if not success:
+                        raise OSError("voice rejected")
+                    sent.append("voice")
+                else:
+                    sent.append("caption")
+            async def hook(event, typ):
+                await self.g.remember_sent_voice(event)
+                return False
+            e.send = send
+            await self.g.gate_tts(e)
+            with patch.object(stage, "call_event_hook", new=hook), patch.object(stage, "logger", Mock()):
+                await r.process(e)
+            self.assertIn("caption", sent)
+            self.assertEqual("voice" in sent, success)
+            self.assertIs(e.send, send)
+            self.assertEqual(len(self.g.memory.recent(p._chat_key(e), 5, 60)), int(success))
+
+    async def test_translation_failure_logs_only_reason(self):
+        self.config.update(anchor_language="英语", anchor_provider="mock")
+        self.ctx.llm_generate.side_effect = Exception("The model output violates Gemini platform policy. PRIVATE")
+        with patch.object(p, "logger") as log:
+            await self.process(Event(reply="PRIVATE"))
+        self.assertIn("provider_filtered", str(log.warning.call_args_list))
+        self.assertNotIn("PRIVATE", str(log.warning.call_args_list))
+        self.assertEqual(p._translation_reason(Exception("SECRET")), "provider_error")
+        self.provider.get_audio.assert_not_awaited()
 
     def test_memory_isolation_and_match(self):
         mem = self.g.memory
