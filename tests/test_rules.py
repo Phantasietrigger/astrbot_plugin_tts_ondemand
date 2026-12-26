@@ -4,6 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
+import voice_intent
 from tts_config import SettingsReader, capture_segments
 
 
@@ -37,3 +38,33 @@ class ConfigTests(unittest.TestCase):
                 raw = {"agent_speech_mode": mode, "enabled": enabled}
                 cfg = reader.read(raw)
                 self.assertEqual(capture_segments(raw), cfg.enabled and cfg.agent_speech_mode != "all")
+
+
+class IntentTests(unittest.TestCase):
+    def test_refusal_exclusion_and_quoted_material(self):
+        cfg = SettingsReader(self.fail).read({
+            "on_demand_verify_regex": True, "on_demand_exclude": ["暂停模式"]
+        })
+        for text in ("不方便听语音", "暂停模式，发条语音吧"):
+            self.assertEqual(voice_intent.plan(text, cfg), voice_intent.IntentPlan(False))
+        self.assertTrue(voice_intent.text_only("不方便听语音"))
+        self.assertFalse(voice_intent.text_only("暂停模式，发条语音吧"))
+        read = "读一下“别发语音”"
+        self.assertEqual(voice_intent.plan(read, cfg), voice_intent.IntentPlan(True, read))
+
+    def test_verification_only_sends_bounded_sample(self):
+        reader = SettingsReader(self.fail)
+        msg = "发条语音吧" + "好" * 200 + "中间内容" + "啊" * 200
+        local = voice_intent.plan(msg, reader.read({}))
+        verified = voice_intent.plan(msg, reader.read({"on_demand_verify_regex": True}))
+        self.assertTrue(local.fallback and verified.fallback)
+        self.assertIsNone(local.sample)
+        self.assertEqual(verified.sample, msg[:150] + "…" + msg[-149:])
+        self.assertNotIn("中间内容", verified.sample)
+
+    def test_discussion_versus_actual_request(self):
+        cfg = SettingsReader(self.fail).read({"on_demand_verify_regex": True})
+        msg = "发语音会扣费吗"
+        self.assertEqual(voice_intent.plan(msg, cfg), voice_intent.IntentPlan(False, msg))
+        self.assertTrue(voice_intent.should_read_quote("读一下这条", cfg))
+        self.assertFalse(voice_intent.should_read_quote("读一下这段天气预报", cfg))
