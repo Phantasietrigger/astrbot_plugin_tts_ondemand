@@ -7,6 +7,7 @@ from pathlib import Path
 import diagnostics
 import emotion_rules
 import voice_intent
+import voice_translation
 from tts_config import SettingsReader, capture_segments
 
 
@@ -119,3 +120,22 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(diagnostics.translation_reason(exc), "http_429")
         invalid = diagnostics.TranslationRejected("changed_markers")
         self.assertEqual(diagnostics.translation_reason(invalid), "changed_markers")
+
+
+class TranslationTests(unittest.TestCase):
+    def test_preserve_effect_order_and_reject_extra_tags(self):
+        request = voice_translation.prepare("嘿(laughs)<#0.4#>你好", "英语")
+        self.assertEqual(request.prompt, "嘿[[T1]][[T2]]你好")
+        line = voice_translation.validate(request, "Hey [[T1]][[T2]]  hi!")
+        self.assertEqual(line, "Hey (laughs)<#0.4#> hi!")
+        for response in ("Hello [[T2]][[T1]]", "Hello [[T1]][[T1]]", "Hello [[T1]][[T2]] (sighs)"):
+            with self.assertRaises(diagnostics.TranslationRejected):
+                voice_translation.validate(request, response)
+
+    def test_japanese_validation_uses_independent_requests(self):
+        first = voice_translation.prepare("好耶(laughs)", "日语")
+        second = voice_translation.prepare("好", "日语")
+        self.assertEqual(voice_translation.validate(second, "いいよ"), "いいよ")
+        self.assertEqual(voice_translation.validate(first, "やった[[T1]]"), "やった(laughs)")
+        with self.assertRaisesRegex(diagnostics.TranslationRejected, "expected_japanese"):
+            voice_translation.validate(second, "Okay")
