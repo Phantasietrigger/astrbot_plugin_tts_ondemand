@@ -370,7 +370,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
 
     def test_preserve_formatting(self):
         raw = "  a   b  \n    [happy](https://x.cn) `(laughs)`\n```\n[sad]\n```  "
-        self.assertEqual(p._strip_voice_tags(raw + "(sighs)"), raw)
+        self.assertEqual(p.emotion_rules.strip_voice_tags(raw + "(sighs)"), raw)
 
     async def test_quote_and_history_stay_out_of_system(self):
         e = Event("读一下")
@@ -470,13 +470,13 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("期待落空", call.args[1]["sad"])
         self.assertNotIn(e.message_str, call.args[0])
         self.assertEqual(call.kwargs["state"]["user_message"], e.message_str)
-        self.assertEqual(list(call.args[1]), list(p._EMO_CRITERIA))
+        self.assertEqual(list(call.args[1]), list(p.emotion_rules.CRITERIA))
         for enabled, message in [(False, "保密"), (True, "  ")]:
             self.config["minimax_emotion_context"] = enabled
             e.message_str = message
             await self.g._judge_emotion(e, "好的", self.g._settings())
             fallback = self.ctx.decision.choose.await_args
-            self.assertEqual(fallback.args, (p._EMO_QUESTION, p._EMO_CRITERIA))
+            self.assertEqual(fallback.args, (p.emotion_rules.QUESTION, p.emotion_rules.CRITERIA))
             self.assertNotIn("user_message", fallback.kwargs["state"])
 
     async def test_legacy_agent_without_end_reason_uses_full_reply(self):

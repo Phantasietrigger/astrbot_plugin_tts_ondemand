@@ -4,6 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
+import emotion_rules
 import voice_intent
 from tts_config import SettingsReader, capture_segments
 
@@ -68,3 +69,30 @@ class IntentTests(unittest.TestCase):
         self.assertEqual(voice_intent.plan(msg, cfg), voice_intent.IntentPlan(False, msg))
         self.assertTrue(voice_intent.should_read_quote("读一下这条", cfg))
         self.assertFalse(voice_intent.should_read_quote("读一下这段天气预报", cfg))
+
+
+class EmotionTests(unittest.TestCase):
+    def test_low_confidence_boundary_and_override(self):
+        cfg = SettingsReader(self.fail).read({"minimax_emotion_auto": ["sad"]})
+        low = emotion_rules.resolve("disgusted", 0.79, cfg)
+        self.assertEqual((low.selected, low.low_probability), ("auto", 0.79))
+        self.assertEqual(emotion_rules.resolve("disgusted", 0.8, cfg).selected, "disgusted")
+        self.assertEqual(emotion_rules.resolve("sad", None, cfg).selected, "auto")
+        self.assertEqual(emotion_rules.resolve("auto", None, cfg).selected, "auto")
+        with self.assertRaises(ValueError):
+            emotion_rules.resolve("unknown", None, cfg)
+
+    def test_control_tags_and_natural_reactions(self):
+        cfg = SettingsReader(self.fail).read({"minimax_emotion_judge": True})
+        self.assertEqual(emotion_rules.detect("（笑）好耶", cfg), ("", "好耶"))
+        self.assertEqual(emotion_rules.detect("[sad]好耶", cfg), ("sad", "好耶"))
+        self.assertEqual(emotion_rules.for_model("whisper", "speech-2.8-hd"), "calm")
+        self.assertEqual(emotion_rules.for_model("whisper", "speech-2.6-hd"), "whisper")
+
+    def test_no_context_and_bounded_current_message(self):
+        question, _, state = emotion_rules.decision_request("好" * 510)
+        self.assertEqual(question, emotion_rules.QUESTION)
+        self.assertEqual(state, {"text": "好" * 500})
+        question, _, state = emotion_rules.decision_request("好", "  今晚   " + "啊" * 350, "群聊")
+        self.assertNotEqual(question, emotion_rules.QUESTION)
+        self.assertEqual(state, {"text": "好", "scene": "群聊", "user_message": "今晚 " + "啊" * 297})
