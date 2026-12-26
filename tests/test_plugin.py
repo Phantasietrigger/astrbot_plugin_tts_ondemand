@@ -334,6 +334,37 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.g.gate_tts(e)
         self.assertIsInstance(e.result.chain[0], Comp.Record)
 
+    async def test_cancel_one_synthesis_while_another_finishes(self):
+        entered, released = asyncio.Event(), asyncio.Event()
+
+        async def synthesize(text):
+            if text == "第一条":
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    released.set()
+            return str(self.audio)
+
+        self.provider.get_audio.side_effect = synthesize
+        first, second = Event(reply="第一条"), Event(reply="第二条")
+        task = asyncio.create_task(self.g.gate_tts(first))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await self.process(second)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(released.is_set())
+        self.assertFalse(getattr(first.result, p._CLAIM_ATTR, False))
+        self.assertIsNone(first.get_extra(p._PENDING_VOICE))
+        chat = p._chat_key(first)
+        self.assertEqual([r.text for r in self.g.memory.recent(chat, 3, 60)], ["第二条"])
+        self.provider.get_audio.side_effect = None
+        await self.process(first)
+        self.assertEqual([r.text for r in self.g.memory.recent(chat, 3, 60)], ["第二条", "第一条"])
+
     async def test_minimax_language_is_local(self):
         self.provider.meta = lambda: NS(type="minimax_tts_api")
         self.provider.lang_boost = "auto"
@@ -631,10 +662,18 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(ProviderMiniMaxTTSAPI, "get_audio", capture):
             await self.g.gate_tts(Event())
+            self.config.update(anchor_language="英语", anchor_provider="mock")
+            self.ctx.llm_generate.return_value = NS(completion_text="All done!")
+            await self.g.gate_tts(Event(reply="搞定了"))
+            self.config["anchor_language"] = "关闭"
             self.config["minimax_emotion_judge"] = False
             await self.g.gate_tts(Event())
         self.assertNotIn("emotion", bodies[0]["voice_setting"])
-        self.assertEqual(bodies[1]["voice_setting"]["emotion"], "sad")
+        self.assertNotIn("emotion", bodies[1]["voice_setting"])
+        self.assertEqual(bodies[1]["language_boost"], "English")
+        self.assertEqual(bodies[1]["text"], "All done!")
+        self.assertEqual(bodies[2]["voice_setting"]["emotion"], "sad")
+        self.assertEqual(bodies[2]["language_boost"], bodies[0]["language_boost"])
         self.g._synth.minimax_direct.assert_not_awaited()
 
     async def test_concurrent_synthesis_keeps_provider_settings_local(self):
@@ -1006,6 +1045,61 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         rec = self.g.memory.add(p._chat_key(e), "本群记录")
         self.g.memory.bind(rec, "17")
         self.assertIsNone(await self.g._quote_note(e, NS(), p._chat_key(e), self.g._settings()))
+
+    def quoted_event(self, group, sender, ts, message_id="17"):
+        e = Event()
+        e.get_platform_name = lambda: "aiocqhttp"
+        e.get_group_id = lambda: group
+        e.get_sender_id = lambda: sender
+        e.get_self_id = lambda: "1"
+        e.message_obj = NS(message=[Comp.Reply(id=message_id, sender_id="1")])
+        e.bot = NS(call_action=AsyncMock(return_value={
+            "sender": {"user_id": 1}, "time": ts, "message": [{"type": "record"}],
+        }))
+        return e
+
+    async def test_onebot_quote_binds_once_and_is_scoped_to_chat(self):
+        self.config.update(recent_mode="off", quote_note_template="引用={text}")
+        ts = int(time.time()) - 5
+        first = self.quoted_event("7", "42", ts)
+        record = self.g.memory.add(p._chat_key(first), "本群语音", ts=ts)
+        req = NS(prompt="")
+        await self.g.inject_voice_context(first, req)
+        first.bot.call_action.assert_awaited_once_with("get_msg", message_id=17)
+        self.assertEqual(record.msg_id, "17")
+        self.assertEqual(req.prompt, "引用=本群语音")
+
+        # 同群另一人引用同一条消息，按已绑定的 ID 直接命中。
+        same_group = self.quoted_event("7", "43", ts + 300)
+        req = NS(prompt="")
+        await self.g.inject_voice_context(same_group, req)
+        same_group.bot.call_action.assert_not_awaited()
+        self.assertEqual(req.prompt, "引用=本群语音")
+        for group, expected in (("8", "引用=另一个群"), ("", p._NOTE_QUOTE_UNKNOWN)):
+            with self.subTest(group=group):
+                other = self.quoted_event(group, "42", ts)
+                if group:
+                    self.g.memory.add(p._chat_key(other), "另一个群", ts=ts)
+                req = NS(prompt="")
+                await self.g.inject_voice_context(other, req)
+                self.assertEqual(req.prompt, expected)
+                other.bot.call_action.assert_awaited_once()
+
+    async def test_onebot_ambiguous_quote_never_binds_a_guess(self):
+        self.config.update(recent_mode="off", quote_note_template="精确={text}")
+        ts = int(time.time()) - 5
+        event = self.quoted_event("7", "42", ts)
+        chat = p._chat_key(event)
+        a = self.g.memory.add(chat, "候选甲", ts=ts - 1)
+        b = self.g.memory.add(chat, "候选乙", ts=ts + 1)
+        self.g.memory.add(p._chat_key(self.quoted_event("8", "42", ts)), "其他群", ts=ts)
+        req = NS(prompt="")
+        await self.g.inject_voice_context(event, req)
+        self.assertIn("候选甲", req.prompt)
+        self.assertIn("候选乙", req.prompt)
+        self.assertNotIn("其他群", req.prompt)
+        self.assertNotIn("精确=", req.prompt)
+        self.assertEqual((a.msg_id, b.msg_id), ("", ""))
 
     async def test_memory_mixed_send_and_cleanup(self):
         self.config.update(keep_text=True)
