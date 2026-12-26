@@ -392,7 +392,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
     async def test_translation_and_subtitles(self):
         self.config.update(anchor_language="日语", anchor_provider="mock", keep_text=True,
                            minimax_emotion_judge=True)
-        self.ctx.llm_generate.return_value = NS(completion_text="はい[[T1]]")
+        self.ctx.llm_generate.return_value = NS(completion_text="はい")
         e = Event(reply="好的(laughs)")
         await self.process(e)
         self.provider.get_audio.assert_awaited_once_with("はい(laughs)")
@@ -400,10 +400,42 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(e.result.chain[0].text, "好的")
         self.assertEqual(self.g.memory.recent(p._chat_key(e), 1, 60)[0].text, "はい(laughs)")
 
+    async def test_chuckle_stays_local_during_translation(self):
+        self.enable_judge(anchor_language="英语", anchor_provider="mock", keep_text=True)
+        self.ctx.llm_generate.return_value = NS(completion_text="Did you believe that?")
+        e = Event(reply="(chuckle)你真信了？")
+        await self.process(e)
+        self.ctx.llm_generate.assert_awaited_once()
+        call = self.ctx.llm_generate.await_args.kwargs
+        self.assertEqual(call["prompt"], "你真信了？")
+        self.assertNotIn("[[T1]]", call["system_prompt"])
+        spoken = "(chuckle)Did you believe that?"
+        self.provider.get_audio.assert_awaited_once_with(spoken)
+        self.assertEqual(e.result.chain[0].text, "你真信了？")
+        self.assertEqual(self.g.memory.recent(p._chat_key(e), 1, 60)[0].text, spoken)
+
+    async def test_edge_tags_do_not_change_inner_marker_order(self):
+        self.config.update(anchor_language="英语", anchor_provider="mock")
+        self.ctx.llm_generate.return_value = NS(completion_text="Hey[[T1]]you[[T2]]!")
+        text = "(chuckle) <#0.2#> 嘿(laughs)你<#0.3#>啊 (sighs)<#1#>"
+        spoken = await self.g._translate_line("mock", text, self.g._settings())
+        call = self.ctx.llm_generate.await_args.kwargs
+        self.assertEqual(call["prompt"], "嘿[[T1]]你[[T2]]啊")
+        self.assertIn("[[T1]]", call["system_prompt"])
+        self.assertEqual(spoken, "(chuckle) <#0.2#> Hey(laughs)you<#0.3#>! (sighs)<#1#>")
+
+    async def test_invented_tags_rejected_even_with_local_prefix(self):
+        self.config.update(anchor_language="英语", anchor_provider="mock")
+        for line in ("[[T1]]Hey", "(chuckle)Hey", "Hey<#1#>", "[sad]Hey"):
+            with self.subTest(line=line):
+                self.ctx.llm_generate.return_value = NS(completion_text=line)
+                with self.assertRaises(ValueError):
+                    await self.g._translate_line("mock", "(chuckle)嘿", self.g._settings())
+
     async def test_wrong_markers_keep_original(self):
         self.config.update(anchor_language="英语", anchor_provider="mock")
         self.ctx.llm_generate.return_value = NS(completion_text="OK")
-        e = Event(reply="好的(laughs)")
+        e = Event(reply="好(laughs)的")
         await self.process(e)
         self.provider.get_audio.assert_not_awaited()
         self.assertEqual(e.result.chain[0].text, "好的")
