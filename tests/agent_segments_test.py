@@ -85,7 +85,7 @@ def speech(tmp_path, monkeypatch):
     audio = tmp_path / "dummy.wav"
     audio.write_bytes(b"test")
     gate._tts_provider = AsyncMock(return_value=NS())
-    gate._synthesize = AsyncMock(return_value=str(audio))
+    gate._synth.synthesize = AsyncMock(return_value=str(audio))
     monkeypatch.setattr(C.Record, "fromFileSystem", lambda path: C.Record(file=path))
     gate._remember = Mock()
     extra = {}
@@ -175,7 +175,7 @@ def test_two_tool_calls(speech, merged, enabled, expected):
     asyncio.run(replay())
     assert boundaries == ([PARTS] if merged else [[x] for x in PARTS])
     assert [m.model_dump() for m in run.messages] == history
-    assert [call.args[1] for call in gate._synthesize.await_args_list] == expected
+    assert [call.args[1] for call in gate._synth.synthesize.await_args_list] == expected
     assert [call.args[1] for call in gate._remember.call_args_list] == expected
 
 
@@ -188,7 +188,7 @@ def render(speech, parts, chain=None, run=None):
     asyncio.run(complete(gate, event, run))
     output = asyncio.run(speak(gate, event, chain))
     spoken = (
-        gate._synthesize.await_args.args[1] if gate._synthesize.await_count else None
+        gate._synth.synthesize.await_args.args[1] if gate._synth.synthesize.await_count else None
     )
     return spoken, output
 
@@ -270,7 +270,7 @@ def test_original_text_and_url(speech, fail, keep):
     gate, _, _ = speech
     gate.config["keep_text"] = keep
     if fail:
-        gate._synthesize.return_value = None
+        gate._synth.synthesize.return_value = None
     url = "https://example.invalid/page"
     parts = [A, A, B + " " + url]
     spoken, output = render(speech, parts)

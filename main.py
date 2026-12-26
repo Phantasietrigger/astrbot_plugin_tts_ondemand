@@ -1,17 +1,12 @@
 import asyncio
 import hashlib
-from copy import copy
 import json
-import os
 import random
 import re
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Callable
-
-import aiohttp
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
@@ -26,13 +21,14 @@ except ModuleNotFoundError as exc:
     SessionServiceManager = None  # AstrBot 4.30 将会话开关并入生效配置
 
 if __package__:
-    from . import diagnostics, emotion_rules, speech_text, tts_config, voice_intent, voice_translation
+    from . import diagnostics, emotion_rules, speech_text, tts_config, voice_intent, voice_synthesis, voice_translation
     from .tts_config import Settings, SettingsReader
     from .voice_memory import VoiceMemory
 else:  # 单文件加载入口（例如离线测试）
     import emotion_rules
     import diagnostics
     import voice_translation
+    import voice_synthesis
     import speech_text
     import tts_config
     import voice_intent
@@ -405,6 +401,7 @@ class TTSLengthGate(Star):
         super().__init__(context)
         self.config = config
         self._settings_reader = SettingsReader(logger.warning)
+        self._synth = voice_synthesis.Synthesizer(logger)
         self._builtin_warned = False
         self._save_task = None
         self._flush = asyncio.Event()
@@ -483,111 +480,6 @@ class TTSLengthGate(Star):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
-    # ---------- TTS 调用 ----------
-    @staticmethod
-    def _provider_type(provider) -> str:
-        """MiniMax 直连前先认清 Provider 类型，避免把别的引擎当成 MiniMax。"""
-        try:
-            meta = provider.meta()
-            return str(getattr(meta, "type", "") or "")
-        except Exception:  # noqa: BLE001
-            return type(provider).__name__
-
-    async def _minimax_direct(
-        self, provider, text: str, emotion: str, timeout: float
-    ) -> "str | None":
-        """直连 MiniMax T2A，带上 emotion 参数。
-
-        AstrBot 自带的 MiniMax Provider 把 emotion 写死在配置里（auto 时直接不传），
-        没法按每条回复变化，所以这里复用它的密钥/音色，只把 emotion 换成本条的情绪。
-        """
-        api_key = str(getattr(provider, "chosen_api_key", "") or "").strip()
-        api_base = str(getattr(provider, "api_base", "") or "").strip()
-        group_id = str(getattr(provider, "group_id", "") or "").strip()
-        model = str(getattr(provider, "model_name", "") or "").strip()
-        voice = dict(getattr(provider, "voice_setting", {}) or {})
-        audio = dict(getattr(provider, "audio_setting", {}) or {})
-        emotion = emotion_rules.for_model(emotion, model)
-        if not (api_key and api_base and emotion):
-            return None
-
-        voice.pop("emotion", None)
-        voice["emotion"] = emotion
-        body = {
-            "model": model,
-            "text": text,
-            "stream": False,
-            "voice_setting": voice,
-            "audio_setting": audio,
-        }
-        lang = str(getattr(provider, "lang_boost", "") or "")
-        if lang:
-            body["language_boost"] = lang
-        if getattr(provider, "is_timber_weight", False):
-            body["timber_weights"] = getattr(provider, "timber_weight", []) or []
-
-        url = api_base
-        if group_id and "GroupId=" not in url:
-            url = f"{url}{'&' if '?' in url else '?'}GroupId={group_id}"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/plain, */*",
-        }
-
-        try:
-            total = timeout or None
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=total)
-            ) as session:
-                async with session.post(url, headers=headers, json=body) as resp:
-                    raw = await resp.text()
-                    if resp.status != 200:
-                        logger.warning(
-                            f"[tts_ondemand] MiniMax 情绪合成 HTTP {resp.status}"
-                        )
-                        return None
-                    data = json.loads(raw)
-            status = (data.get("base_resp") or {}).get("status_code", 0)
-            if status not in (0, "0", None):
-                logger.warning(
-                    f"[tts_ondemand] MiniMax 情绪合成失败，状态码 {status}"
-                )
-                return None
-            hex_audio = ((data.get("data") or {}).get("audio")) or ""
-            if not hex_audio:
-                logger.warning("[tts_ondemand] MiniMax 返回中没有音频数据")
-                return None
-            audio_bytes = bytes.fromhex(hex_audio)
-        except asyncio.TimeoutError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[tts_ondemand] MiniMax 情绪合成出错: {type(exc).__name__}")
-            return None
-
-        fmt = str(audio.get("format") or "mp3").lower()
-        if fmt not in ("mp3", "wav", "flac", "pcm"):
-            fmt = "mp3"
-        try:
-            from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
-
-            temp_dir = str(get_astrbot_temp_path())
-        except Exception:  # noqa: BLE001
-            temp_dir = tempfile.gettempdir()
-        os.makedirs(temp_dir, exist_ok=True)
-        path = os.path.join(
-            temp_dir,
-            f"minimax_tts_emo_{int(time.time() * 1000)}_{random.randint(100, 999)}.{fmt}",
-        )
-        try:
-            with open(path, "wb") as fh:
-                fh.write(audio_bytes)
-        except OSError as exc:
-            logger.warning(f"[tts_ondemand] 写入语音文件失败: {exc}")
-            return None
-        logger.info(f"[tts_ondemand] MiniMax 情绪合成成功：{emotion}，{len(text)} 字")
-        return path
-
     async def _tts_provider(self, event: AstrMessageEvent):
         umo = event.unified_msg_origin
         try:
@@ -604,28 +496,6 @@ class TTSLengthGate(Star):
             return None
 
         return provider
-
-    async def _synthesize(self, provider, text, timeout, emotion, language):
-        ptype = self._provider_type(provider)
-        if ptype == "minimax_tts_api" and (language != "关闭" or emotion == "auto"):
-            provider = copy(provider)
-            if language != "关闭":
-                provider.lang_boost = {"日语": "Japanese", "英语": "English"}[language]
-            if emotion == "auto":
-                # MiniMax 的自动模式要求省略该字段，不能传字符串 "auto"。
-                provider.voice_setting = dict(getattr(provider, "voice_setting", None) or {})
-                provider.voice_setting.pop("emotion", None)
-                emotion = ""
-
-        # 有情绪 + 是 MiniMax：直连接口，把 emotion 传进去；
-        # 没情绪时走 TTS 模型自己的 emotion 配置（例如 auto）。
-        if emotion and ptype == "minimax_tts_api":
-            path = await self._minimax_direct(provider, text, emotion, timeout)
-            if path:
-                return path
-            logger.warning("[tts_ondemand] 情绪合成未成功，退回提供商原配置合成")
-
-        return await provider.get_audio(text) or None
 
     # ---------- 同一次对话去重 ----------
     @staticmethod
@@ -948,7 +818,7 @@ class TTSLengthGate(Star):
             provider = await self._tts_provider(event)
             if provider is None:
                 return False
-            ptype = self._provider_type(provider)
+            ptype = voice_synthesis.provider_type(provider)
             prepared = await self._prepare_voice(
                 event, original, cfg, emotion, ptype == "minimax_tts_api"
             )
@@ -958,7 +828,7 @@ class TTSLengthGate(Star):
             started = time.monotonic()
             try:
                 path = await asyncio.wait_for(
-                    self._synthesize(provider, plan.spoken, cfg.tts_timeout, emotion, cfg.anchor_language),
+                    self._synth.synthesize(provider, plan.spoken, cfg.tts_timeout, emotion, cfg.anchor_language),
                     timeout=cfg.tts_timeout or None,
                 )
             except Exception as exc:

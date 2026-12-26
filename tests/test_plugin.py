@@ -311,9 +311,9 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.provider.lang_boost = "auto"
         self.config.update(anchor_language="英语", anchor_provider="mock")
         self.ctx.llm_generate.return_value = NS(completion_text="Hello!")
-        self.g._minimax_direct = AsyncMock(return_value=str(self.audio))
+        self.g._synth.minimax_direct = AsyncMock(return_value=str(self.audio))
         await self.process(Event(reply="（笑）你好"))
-        provider, text, emotion, timeout = self.g._minimax_direct.await_args.args
+        provider, text, emotion, timeout = self.g._synth.minimax_direct.await_args.args
         self.assertEqual((provider.lang_boost, text, emotion, timeout), ("English", "Hello!", "happy", 30))
         self.assertEqual(self.provider.lang_boost, "auto")
         self.provider.get_audio.assert_not_awaited()
@@ -426,7 +426,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.provider.lang_boost = "auto"
         self.config.update(minimax_emotion_judge=True, **options)
         self.ctx.decision.choose.return_value = NS(choice="auto", probability=0.99)
-        self.g._minimax_direct = AsyncMock(return_value=str(self.audio))
+        self.g._synth.minimax_direct = AsyncMock(return_value=str(self.audio))
 
     async def test_upgrade_defaults_and_priority(self):
         self.enable_judge()
@@ -437,7 +437,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.g._settings().emo_judge_first)
         self.config["minimax_emotion_judge_first"] = False
         await self.process(Event(reply="居然赢了"))
-        self.assertEqual(self.g._minimax_direct.await_args.args[2], "surprised")
+        self.assertEqual(self.g._synth.minimax_direct.await_args.args[2], "surprised")
         self.ctx.decision.choose.assert_not_awaited()
         await self.process(Event("私密消息", "好的"))
         args = self.ctx.decision.choose.await_args
@@ -445,7 +445,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args.kwargs["state"], {"text": "好的"})
         self.config.update(minimax_emotion_judge_first=True, minimax_emotion_auto=["sad"])
         await self.process(Event(reply="[sad]居然赢了"))
-        self.assertEqual(self.g._minimax_direct.await_args.args[2], "sad")
+        self.assertEqual(self.g._synth.minimax_direct.await_args.args[2], "sad")
         self.ctx.decision.choose.assert_awaited_once()
 
     async def test_judge_first_switch_respects_disabled_features(self):
@@ -457,7 +457,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.process(Event())
         self.config.update(minimax_emotion_judge=False, trigger_probability=1)
         await self.process(Event(reply="好耶"))
-        self.assertEqual(self.g._minimax_direct.await_args.args[2], "happy")
+        self.assertEqual(self.g._synth.minimax_direct.await_args.args[2], "happy")
         self.ctx.decision.choose.assert_not_awaited()
 
     async def test_context_prompt_only_with_user_text(self):
@@ -500,7 +500,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             {"text": "居然赢了", "scene": "私聊", "user_message": "刚才摔倒了"},
             {"text": "居然赢了", "scene": "群聊", "user_message": "哈" * 300},
         ])
-        self.g._minimax_direct.assert_not_awaited()
+        self.g._synth.minimax_direct.assert_not_awaited()
 
     @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires AstrBot decision and TTS adapters")
     async def test_sdk_auto_choice_and_minimax_body(self):
@@ -535,7 +535,32 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             await self.g.gate_tts(Event())
         self.assertNotIn("emotion", bodies[0]["voice_setting"])
         self.assertEqual(bodies[1]["voice_setting"]["emotion"], "sad")
-        self.g._minimax_direct.assert_not_awaited()
+        self.g._synth.minimax_direct.assert_not_awaited()
+
+    async def test_concurrent_synthesis_keeps_provider_settings_local(self):
+        class Provider:
+            lang_boost = "auto"
+            voice_setting = {"voice_id": "demo", "emotion": "sad"}
+
+            def meta(self):
+                return NS(type="minimax_tts_api")
+
+            async def get_audio(self, text):
+                await asyncio.sleep(0)
+                return self.lang_boost, self.voice_setting.get("emotion")
+
+        provider = Provider()
+        synth = self.g._synth
+        synth.minimax_direct = AsyncMock(return_value=None)
+        results = await asyncio.gather(
+            synth.synthesize(provider, "こんにちは", 3, "auto", "日语"),
+            synth.synthesize(provider, "Hello", 3, "happy", "英语"),
+            synth.synthesize(provider, "你好", 3, "", "关闭"),
+        )
+        self.assertEqual(results, [("Japanese", None), ("English", "sad"), ("auto", "sad")])
+        synth.minimax_direct.assert_awaited_once()
+        self.assertEqual(provider.voice_setting, {"voice_id": "demo", "emotion": "sad"})
+        self.assertEqual(provider.lang_boost, "auto")
 
     async def test_auto_per_request_and_error_fallback(self):
         self.enable_judge()
@@ -565,7 +590,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[1:], [(provider.voice_setting, "English")] * 3)
         self.assertEqual(provider.voice_setting["emotion"], "angry")
         self.assertEqual(provider.lang_boost, "auto")
-        self.g._minimax_direct.assert_not_awaited()
+        self.g._synth.minimax_direct.assert_not_awaited()
 
     async def test_disgust_fallback_is_explicit_auto(self):
         self.enable_judge()
@@ -586,11 +611,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.process(Event(reply="晚安"))
         self.ctx.decision.choose.assert_not_awaited()
         await self.process(Event())
-        self.g._minimax_direct.assert_not_awaited()
+        self.g._synth.minimax_direct.assert_not_awaited()
         self.assertEqual(self.provider.get_audio.await_count, 2)
         self.ctx.decision.choose.return_value = NS(choice="disgusted", probability=0.8)
         await self.process(Event())
-        self.assertEqual(self.g._minimax_direct.await_args.args[2], "disgusted")
+        self.assertEqual(self.g._synth.minimax_direct.await_args.args[2], "disgusted")
 
     async def test_parallel_judge_and_translation(self):
         self.enable_judge(anchor_language="英语", anchor_provider="translator",
@@ -614,7 +639,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                          {"text": "是谁呀", "user_message": "门响了"})
         self.assertEqual(self.ctx.llm_generate.await_args.kwargs["contexts"], [])
         self.assertEqual(self.ctx.llm_generate.await_args.kwargs["prompt"], "是谁呀")
-        self.assertEqual(self.g._minimax_direct.await_args.args[1:3], ("Who is there?", "fearful"))
+        self.assertEqual(self.g._synth.minimax_direct.await_args.args[1:3], ("Who is there?", "fearful"))
 
     async def test_translation_timeout_cancels_judge_and_allows_retry(self):
         self.enable_judge(anchor_language="英语", anchor_timeout=0.05)
@@ -678,7 +703,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         async def slow(*args):
             await asyncio.sleep(0.1)
 
-        self.g._minimax_direct = AsyncMock(side_effect=slow)
+        self.g._synth.minimax_direct = AsyncMock(side_effect=slow)
 
         async def fallback(text):
             await slow()
@@ -833,9 +858,9 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             self.ctx.decision.choose.reset_mock()
             await self.process(Event(reply=text))
             self.ctx.decision.choose.assert_awaited_once()
-        self.g._minimax_direct.assert_not_awaited()
+        self.g._synth.minimax_direct.assert_not_awaited()
         await self.process(Event(reply="[sad]我没事"))
-        self.assertEqual(self.g._minimax_direct.await_args.args[2], "sad")
+        self.assertEqual(self.g._synth.minimax_direct.await_args.args[2], "sad")
         self.ctx.decision.choose.reset_mock()
         self.config.update(trigger_probability=0)
         await self.process(Event(reply="我没生气"))
