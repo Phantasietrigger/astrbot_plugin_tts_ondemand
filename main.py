@@ -22,6 +22,7 @@ except ModuleNotFoundError as exc:
 if __package__:
     from . import (
         agent_speech,
+        config_view,
         diagnostics,
         emotion_rules,
         speech_text,
@@ -34,6 +35,7 @@ if __package__:
     from .voice_memory import VoiceMemory
 else:  # 单文件加载入口（例如离线测试）
     import agent_speech
+    import config_view
     import diagnostics
     import emotion_rules
     import speech_text
@@ -325,6 +327,7 @@ class TTSLengthGate(Star):
         self._save_task = None
         self._flush = asyncio.Event()
         self._maintenance = None
+        self._remove_view = None
 
         path = None
         try:
@@ -845,6 +848,10 @@ class TTSLengthGate(Star):
 
     async def initialize(self):
         self._maintenance = asyncio.create_task(self._prune_loop())
+        try:
+            self._remove_view = config_view.register(self.context, self.config)
+        except Exception as exc:
+            logger.warning(f"[tts_ondemand] 配置预览不可用，仍可使用原生设置：{type(exc).__name__}")
 
     async def _prune_loop(self):
         while True:
@@ -903,6 +910,9 @@ class TTSLengthGate(Star):
 
     async def terminate(self):
         """插件卸载 / 重载时把还没落盘的记录写掉。"""
+        if self._remove_view is not None:
+            self._remove_view()
+            self._remove_view = None
         if self._maintenance is not None:
             self._maintenance.cancel()
             await asyncio.gather(self._maintenance, return_exceptions=True)

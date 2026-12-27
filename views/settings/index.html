@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>按需语音配置</title>
+  <style>
+    :root { color-scheme: light dark; font: 15px/1.55 system-ui, sans-serif }
+    body { margin: 1rem auto; max-width: 72rem; padding: 0 1rem; overflow-wrap: anywhere }
+    h1 { font-size: 1.3rem; margin: 0 }
+    h2 { font-size: 1.15rem; margin: 1rem 0 .3rem }
+    p { margin: .4rem 0 }
+    .tools { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem; margin: .8rem 0 }
+    button, select, input { font: inherit; padding: .25rem .45rem; max-width: 100%; box-sizing: border-box }
+    article { padding: .75rem 0; border-top: 1px solid #8886 }
+    .row { display: grid; grid-template-columns: 44% 1fr; gap: .25rem 1rem }
+    code { display: block; font-size: .88rem; opacity: .8 }
+    details { margin-top: .25rem }
+    summary, button { cursor: pointer }
+    ul { margin: .25rem 0; padding-left: 1.5rem }
+    .value { white-space: pre-wrap }
+    .note { font-size: .92rem; opacity: .85 }
+    @media (max-width: 620px) { .row { grid-template-columns: 1fr } }
+  </style>
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <script src="./settings.js" defer></script>
+</head>
+<body>
+  <h1>按需语音配置 · 实验版</h1>
+  <p>本页只读。请在 AstrBot 的插件设置中修改并保存，再回到这里刷新。</p>
+  <div class="tools">
+    <label>分组 <select id="group"><option value="">全部</option></select></label>
+    <input id="query" type="search" aria-label="搜索配置" placeholder="搜索名称、键名或说明">
+    <label><input type="checkbox" id="changed"> 仅看非默认项</label>
+    <button id="refresh" type="button">刷新</button>
+  </div>
+  <p id="status" role="status">正在读取配置…</p>
+  <main id="settings"></main>
+</body>
+</html>

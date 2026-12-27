@@ -9,3 +9,8 @@ tags:
   - tts
   - minimax
 astrbot_version: ">=4.29.4"
+views:
+  - name: settings
+    target: plugin_page
+    title: 语音配置（实验）
+    description: 分组查看当前配置、解析结果和默认值，只读。
