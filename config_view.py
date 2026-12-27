@@ -12,30 +12,33 @@ else:
 
 
 ROUTE = "/astrbot_plugin_tts_ondemand/settings"
+BASIC = "基础与普通回复"
+INTENT = "按需触发"
+TRANSLATION = "翻译与合成"
+EMOTION = "MiniMax 专属 · 情绪判断"
 GROUPS = {
-    "基础与范围": (
+    BASIC: (
         "enabled", "respect_session_tts", "only_llm_result", "skip_platforms",
         "min_chars", "max_chars", "trigger_probability",
     ),
-    "按需触发": (
+    INTENT: (
         "on_demand", "on_demand_patterns", "on_demand_exclude", "on_demand_max_chars",
         "on_demand_hint", "on_demand_read_quoted", "on_demand_use_decision",
         "on_demand_verify_regex", "on_demand_decision_threshold",
         "on_demand_decision_provider", "on_demand_soft_cues",
     ),
-    "文本清理": (
+    "朗读文本与标签": (
         "filter_url", "url_action", "skip_if_code", "skip_if_at", "strip_at_text",
         "strip_emoji", "cleanup_markdown", "custom_filter_patterns", "strip_tags_in_text",
+        "emotion_prompt_enable", "emotion_prompt",
+    ),
+    TRANSLATION: ("anchor_language", "anchor_provider", "anchor_timeout", "tts_timeout"),
+    EMOTION: (
+        "minimax_emotion", "minimax_emotion_judge", "minimax_emotion_judge_first",
+        "minimax_emotion_judge_provider", "minimax_emotion_context", "minimax_emotion_auto",
+        "disgusted_min_probability", "minimax_emotion_keywords", "disgusted_keywords",
     ),
     "回复方式": ("keep_text", "agent_speech_mode", "dedupe_same_event"),
-    "翻译与合成": ("anchor_language", "anchor_provider", "anchor_timeout", "tts_timeout"),
-    "情绪与标签": (
-        "minimax_emotion", "minimax_emotion_keywords", "minimax_emotion_judge",
-        "minimax_emotion_judge_provider", "minimax_emotion_context",
-        "minimax_emotion_judge_first", "minimax_emotion_auto",
-        "disgusted_min_probability", "disgusted_keywords", "emotion_prompt_enable",
-        "emotion_prompt",
-    ),
     "语音记忆": (
         "voice_memory", "memory_persist", "memory_size", "memory_keep_hours",
         "inject_quote", "match_tolerance", "recent_mode", "recent_count",
@@ -88,6 +91,67 @@ def _safe_value(value, field):
     return value if isinstance(value, (str, int, float)) else None
 
 
+def _overview(cfg):
+    """只解释插件开关，不推测会话选中的 TTS 或判断服务是否可用。"""
+    if not cfg.enabled:
+        return {BASIC: "插件总开关已关闭，以下配置暂不生效。"}
+    if not cfg.od_enable:
+        intent = "已关闭点名触发，只按普通回复规则处理。"
+    elif not cfg.od_use_decision:
+        intent = "只用本地规则识别语音请求，点名时跳过概率。"
+    elif cfg.od_verify_regex:
+        intent = "模型复核用户是否点名要语音，确认后跳过概率。"
+    else:
+        intent = "点名时跳过概率。先看本地规则，带语音线索的短消息可交给模型。"
+
+    if not cfg.emo_enable:
+        emotion = "沿用提供商的语气设置，插件不指定情绪。"
+    elif not cfg.emo_judge:
+        emotion = "先看标记，再匹配关键词，不调用情绪判断模型。"
+    elif cfg.emo_judge_first:
+        emotion = "优先看 [sad] 等标记，跳过关键词。模型可选具体情绪或 auto。"
+    else:
+        emotion = "先看标记和关键词，未命中再让模型选情绪或 auto。"
+    language = cfg.anchor_language
+    translation = "按原文朗读。"
+    if language in ("日语", "英语"):
+        translation = f"合成前将台词翻译成{language}。"
+    elif language != "关闭":
+        translation = "语音语言配置异常，请检查原生设置。"
+    return {
+        BASIC: f"符合条件的普通回复按 {cfg.prob * 100:g}% 的概率转语音。",
+        INTENT: intent,
+        TRANSLATION: translation,
+        EMOTION: emotion,
+    }
+
+
+def _inactive_reasons(cfg):
+    """保留已保存的值，同时说明哪些选项被当前模式跳过。"""
+    reasons = {}
+    if not cfg.enabled:
+        return reasons  # 总开关由概览统一说明
+    if not cfg.od_enable:
+        reasons.update({k: "按需触发已关闭" for k in GROUPS[INTENT] if k != "on_demand"})
+    elif not cfg.od_use_decision:
+        for key in ("on_demand_verify_regex", "on_demand_decision_threshold",
+                    "on_demand_decision_provider", "on_demand_soft_cues"):
+            reasons[key] = "语音请求的模型判断已关闭"
+    if cfg.anchor_language == "关闭":
+        reasons["anchor_provider"] = reasons["anchor_timeout"] = "未开启翻译"
+    if not cfg.emo_prompt_enable:
+        reasons["emotion_prompt"] = "未开启标签提示词"
+    if not cfg.emo_enable:
+        reasons.update({k: "MiniMax 情绪合成已关闭" for k in GROUPS[EMOTION] if k != "minimax_emotion"})
+    elif not cfg.emo_judge:
+        for key in ("minimax_emotion_judge_provider", "minimax_emotion_context",
+                    "minimax_emotion_judge_first", "disgusted_min_probability"):
+            reasons[key] = "未开启情绪判断模型"
+    elif cfg.emo_judge_first:
+        reasons["minimax_emotion_keywords"] = reasons["disgusted_keywords"] = "模型优先，跳过关键词"
+    return reasons
+
+
 def snapshot(config, schema):
     """按与语音处理相同的规则读取快照，不触碰运行实例的正则缓存。"""
     values = {}
@@ -96,6 +160,8 @@ def snapshot(config, schema):
             spec = schema[key]
             values[key] = _safe_value(config.get(key, spec["default"]), spec)
     settings = SettingsReader(lambda _: None).read(values)
+    overview = _overview(settings)
+    inactive = _inactive_reasons(settings)
     groups = []
     for name, keys in GROUPS.items():
         rows = []
@@ -106,10 +172,9 @@ def snapshot(config, schema):
             default = spec["default"]
             rows.append({
                 "key": key,
-                "label": "插件总开关" if key == "enabled" else re.sub(
-                    r"^【[^】]*】", "", spec["description"]
-                ),
+                "label": re.sub(r"^【[^】]*】", "", spec["description"]),
                 "hint": spec.get("hint", ""),
+                "inactive": inactive.get(key, ""),
                 "current": _display(current, spec),
                 "default": _display(default, spec),
                 "changed": current != default,
@@ -118,7 +183,10 @@ def snapshot(config, schema):
                     isinstance(current, bool) != isinstance(effective, bool)
                 ),
             })
-        groups.append({"name": name, "rows": rows})
+        groups.append({
+            "name": name, "scope": "minimax" if name == EMOTION else "common",
+            "summary": overview.get(name, ""), "rows": rows,
+        })
     return {"version": 1, "groups": groups}
 
 

@@ -11,6 +11,8 @@
     h1 { font-size: 1.3rem; margin: 0 }
     h2 { font-size: 1.15rem; margin: 1rem 0 .3rem }
     p { margin: .4rem 0 }
+    #overview { margin: .8rem 0 }
+    #overview p:not([hidden]) { display: grid; grid-template-columns: 13rem 1fr; align-items: center; gap: .5rem }
     .tools { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem; margin: .8rem 0 }
     button, select, input { font: inherit; padding: .25rem .45rem; max-width: 100%; box-sizing: border-box }
     article { padding: .75rem 0; border-top: 1px solid #8886 }
@@ -21,16 +23,25 @@
     ul { margin: .25rem 0; padding-left: 1.5rem }
     .value { white-space: pre-wrap }
     .note { font-size: .92rem; opacity: .85 }
-    @media (max-width: 620px) { .row { grid-template-columns: 1fr } }
+    @media (max-width: 620px) {
+      .row, #overview p:not([hidden]) { grid-template-columns: 1fr; gap: .2rem }
+      #overview button { justify-self: start }
+    }
   </style>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
   <script src="./settings.js" defer></script>
 </head>
 <body>
   <h1>按需语音配置 · 实验版</h1>
-  <p>本页只读。请在 AstrBot 的插件设置中修改并保存，再回到这里刷新。</p>
+  <p><strong>推荐 MiniMax TTS API</strong>（minimax_tts_api）。请在 AstrBot 为会话选好 TTS。</p>
+  <p>无论选哪种 TTS，插件都能识别语音请求、翻译台词。<strong>情绪判断仅适用于 MiniMax。</strong></p>
+  <p class="note">本页只读，展示插件设置，不检测各会话的 TTS。请在 AstrBot 插件设置中修改并保存，再回来刷新。</p>
+  <nav id="overview" aria-label="按当前配置查看判断流程"></nav>
   <div class="tools">
-    <label>分组 <select id="group"><option value="">全部</option></select></label>
+    <label>查看 <select id="group">
+      <option value="">全部设置</option>
+      <option value="common">仅看通用设置（其他 TTS）</option>
+    </select></label>
     <input id="query" type="search" aria-label="搜索配置" placeholder="搜索名称、键名或说明">
     <label><input type="checkbox" id="changed"> 仅看非默认项</label>
     <button id="refresh" type="button">刷新</button>

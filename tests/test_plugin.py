@@ -591,6 +591,24 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.g._synth.minimax_direct.await_args.args[2], "happy")
         self.ctx.decision.choose.assert_not_awaited()
 
+    async def test_only_emotion_judgment_depends_on_the_session_tts(self):
+        self.enable_judge(trigger_probability=0, on_demand_verify_regex=True,
+                          minimax_emotion_context=True, anchor_language="英语",
+                          anchor_provider="translator")
+        self.ctx.decision.yes_no.return_value = True
+        self.ctx.llm_generate.return_value = NS(completion_text="Hello!")
+        other = NS(meta=lambda: NS(type="other"), get_audio=AsyncMock(return_value=str(self.audio)))
+        self.ctx.get_using_tts_provider_async.side_effect = [other, self.provider]
+        for count in (1, 2):
+            await self.process(Event("用语音回复我，今天过得怎么样？", "你好！"))
+            self.assertEqual(self.ctx.decision.yes_no.await_count, count)
+            self.assertEqual(self.ctx.llm_generate.await_count, count)
+            self.assertEqual(self.ctx.decision.choose.await_count, count - 1)
+        other.get_audio.assert_awaited_once_with("Hello!")
+        self.provider.get_audio.assert_awaited_once_with("Hello!")
+        self.assertEqual(self.ctx.decision.choose.await_args.kwargs["state"]["text"], "你好！")
+        self.g._synth.minimax_direct.assert_not_awaited()
+
     async def test_context_prompt_only_with_user_text(self):
         self.enable_judge(minimax_emotion_context=True)
         e = Event("我又忘了你的生日")

@@ -6,6 +6,7 @@ const changed = document.querySelector("#changed");
 const refresh = document.querySelector("#refresh");
 const statusLine = document.querySelector("#status");
 const settings = document.querySelector("#settings");
+const overview = document.querySelector("#overview");
 let groups = [];
 
 function element(tag, text, className) {
@@ -49,22 +50,56 @@ function renderField(field) {
   }
   row.append(title, values);
   article.append(row);
+  if (field.inactive) article.append(element("p", "当前不生效 · " + field.inactive, "inactive"));
   if (field.hint) article.append(element("p", field.hint, "note"));
   return article;
+}
+
+function showGroups(sections) {
+  groups = sections;
+  const previous = group.value;
+  for (const option of group.querySelectorAll("[data-section]")) option.remove();
+  overview.replaceChildren();
+  for (const section of groups) {
+    const option = new Option(section.name, section.name);
+    option.dataset.section = section.scope;
+    group.add(option);
+    if (!section.summary) continue;
+    const line = element("p");
+    line.dataset.scope = section.scope;
+    const button = element("button", section.name);
+    button.type = "button";
+    button.addEventListener("click", () => {
+      group.value = section.name;
+      query.value = "";
+      changed.checked = false;
+      render();
+      group.focus();
+    });
+    line.append(button, element("span", section.summary));
+    overview.append(line);
+  }
+  if (previous === "common" || groups.some(s => s.name === previous)) group.value = previous;
+  render();
 }
 
 function render() {
   if (!groups.length) return;
   const term = query.value.trim().toLowerCase();
+  const commonOnly = group.value === "common";
+  for (const line of overview.children) {
+    line.hidden = commonOnly && line.dataset.scope === "minimax";
+  }
   let total = 0, visible = 0, modified = 0;
   settings.replaceChildren();
   for (const section of groups) {
     const fields = section.rows.filter(field => {
       total++;
       if (field.changed) modified++;
-      return (!group.value || group.value === section.name) &&
+      return (!group.value || group.value === section.name || group.value === section.scope) &&
         (!changed.checked || field.changed) &&
-        [section.name, field.label, field.key, field.hint].some(v => v.toLowerCase().includes(term));
+        [section.name, field.label, field.key, field.hint, field.inactive || ""]
+          .some(v => v.toLowerCase().includes(term));
     });
     if (!fields.length) continue;
     visible += fields.length;
@@ -79,6 +114,7 @@ function render() {
 async function load() {
   const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
   groups = [];
+  overview.replaceChildren();
   settings.replaceChildren();
   if (!bridge?.ready || !bridge.apiGet || window.parent === window) {
     statusLine.textContent = "请从 AstrBot 插件页打开。若面板不支持此功能，请使用原生插件设置。";
@@ -95,14 +131,10 @@ async function load() {
     if (data?.version !== 1 || !Array.isArray(data.groups) || !data.groups.length) {
       throw new Error("unsupported response");
     }
-    groups = data.groups;
-    const previous = group.value;
-    group.replaceChildren(new Option("全部", ""));
-    for (const section of groups) group.add(new Option(section.name, section.name));
-    if (groups.some(s => s.name === previous)) group.value = previous;
-    render();
+    showGroups(data.groups);
   } catch {
     groups = [];
+    overview.replaceChildren();
     settings.replaceChildren();
     statusLine.textContent = "读取失败。请检查面板登录状态和插件是否启用，然后刷新。原生插件设置仍可使用。";
   } finally {
