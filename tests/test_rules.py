@@ -44,6 +44,76 @@ class ConfigTests(unittest.TestCase):
 
 
 class IntentTests(unittest.TestCase):
+    def test_builtin_mentions_do_not_force_even_on_timeout(self):
+        reader = SettingsReader(self.fail)
+        for verify in (True, False):
+            cfg = reader.read({"on_demand_verify_regex": verify})
+            for text in (
+                "我给你发条语音", "我想给你发条语音", "你怎么又发语音了",
+                "群里有人发语音吗？", "你发语音的声音好小", "你的语音回复有点慢",
+                "语音回复是怎么实现的？", "我昨天发语音的时候被打断了",
+                "请问“发语音”这个词为什么会触发？", "TTS 太贵了",
+                "再说一遍刚才的结论", "不用再说一遍", "这个秘密我没说出来",
+                "读一下这条报错", "读一下这个文件，帮我找下问题", "Can you read this code?",
+            ):
+                with self.subTest(text=text, verify=verify):
+                    self.assertFalse(voice_intent.plan(text, cfg).fallback)
+        repeat = "再说一遍刚才的结论"
+        self.assertEqual(voice_intent.plan(repeat, reader.read({"on_demand_verify_regex": True})),
+                         voice_intent.IntentPlan(False, repeat))
+
+    def test_clear_requests_and_quoted_refusals(self):
+        cfg = SettingsReader(self.fail).read({})
+        for text in (
+            "发条语音吧", "你给我发条语音", "帮我发个语音", "能用语音告诉我" + "好" * 100,
+            "能不能用语音说一遍", "可不可以发语音", "用语音读一下这段代码",
+            "说给我听", "用语音再说一遍", "语音回复有点慢，还是发条语音吧",
+            "把“别发语音”读出来", "把「别发语音」读给我听", "朗读一下‘只回文字’",
+            '念一下"别说话"', "用语音把这句念出来：‘别发语音’",
+            "照读「别发语音」", "Please read this out loud.",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(voice_intent.text_only(text))
+                self.assertTrue(voice_intent.plan(text, cfg).fallback)
+        for text in ("今天只回文字", "只用文本", "现在不能听语音", "我在开会，别出声",
+                     "别发语音，读一下“你好”", "我现在不方便听语音，能不能改天再发语音",
+                     "把“你好”读出来，但别发语音", "他说“别发语音”", "不要朗读“只回文字”"):
+            with self.subTest(text=text):
+                self.assertTrue(voice_intent.text_only(text))
+        self.assertTrue(voice_intent.plan("不要只回文字，发条语音", cfg).fallback)
+        self.assertTrue(voice_intent.should_read_quote("读一下刚才那句", cfg))
+        self.assertFalse(voice_intent.should_read_quote("念一下这段天气预报", cfg))
+
+    def test_soft_cue_boundaries_and_custom_rules(self):
+        reader = SettingsReader(self.fail)
+        cfg = reader.read({})
+        for text in ("我很怀念那个夏天", "概念验证", "读书", "我阅读了新闻",
+                     "I already did it", "missing", "thread", "tuesday", "invoice"):
+            with self.subTest(text=text):
+                self.assertEqual(voice_intent.plan(text, cfg), voice_intent.IntentPlan(False))
+        for text in ("可以念给我吗", "帮忙读一读", "给我唱首歌", "能READ一下吗", "please SING!"):
+            self.assertEqual(voice_intent.plan(text, cfg).sample, text)
+        custom = reader.read({"on_demand_patterns": ["给你发条语音", "AAA", "TTS", "说一遍"],
+                              "on_demand_exclude": ["静默"], "on_demand_soft_cues": ["ead"]})
+        for text in ("我给你发条语音", "aaa", "TTS 太贵了", "再说一遍"):
+            self.assertTrue(voice_intent.plan(text, custom).fallback)
+        self.assertFalse(voice_intent.plan("静默 aaa", custom).fallback)
+        self.assertFalse(voice_intent.plan("用语音告诉我", custom).fallback)
+        self.assertEqual(voice_intent.plan("already", custom).sample, "already")
+
+    def test_saved_defaults_and_long_technical_messages(self):
+        schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_bytes())
+        defaults = {k: v["default"] for k, v in schema.items()}
+        cfg = SettingsReader(self.fail).read(dict(defaults, on_demand_verify_regex=True))
+        for text in ("TTS 怎么配置？", "请读一下这段代码", "读一下这个日志"):
+            self.assertIsNone(voice_intent.plan(text + "x" * 100, cfg).sample)
+        long_request = "用语音告诉我" + "好" * 320
+        self.assertTrue(voice_intent.plan(long_request, cfg).fallback)
+        self.assertEqual(len(voice_intent.plan(long_request, cfg).sample), 300)
+        cfg = SettingsReader(self.fail).read({"on_demand_patterns": [], "on_demand_soft_cues": []})
+        self.assertTrue(voice_intent.plan("给我发条语音", cfg).fallback)
+        self.assertIsNone(voice_intent.plan("听听嘛", cfg).sample)
+
     def test_refusal_exclusion_and_quoted_material(self):
         cfg = SettingsReader(self.fail).read({
             "on_demand_verify_regex": True, "on_demand_exclude": ["暂停模式"]

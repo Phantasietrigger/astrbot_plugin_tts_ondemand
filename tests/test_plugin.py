@@ -951,6 +951,31 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.g._on_demand_flag(e))
         self.provider.get_audio.assert_not_awaited()
 
+    async def test_explicit_text_only_overrides_probability_and_quoted_refusal_is_material(self):
+        self.config.update(trigger_probability=1, on_demand_verify_regex=True)
+        self.ctx.decision.yes_no.return_value = True
+        for message in ("今天只回文字", "现在不能听语音", "别出声，发文字给我"):
+            await self.process(Event(message))
+        self.ctx.decision.yes_no.assert_not_awaited()
+        self.provider.get_audio.assert_not_awaited()
+        self.config.update(trigger_probability=0)
+        await self.process(Event("把「别发语音」读出来", "别发语音"))
+        self.ctx.decision.yes_no.assert_awaited_once()
+        self.provider.get_audio.assert_awaited_once_with("别发语音")
+
+    async def test_ambiguous_timeout_and_irrelevant_soft_cues(self):
+        self.config.update(trigger_probability=0, on_demand_verify_regex=True)
+        self.ctx.decision.yes_no.side_effect = asyncio.TimeoutError
+        for text in ("怀念过去", "I already did it"):
+            await self.process(Event(text))
+        self.ctx.decision.yes_no.assert_not_awaited()
+        for text in ("我给你发条语音", "你怎么又发语音了", "TTS 太贵了", "再说一遍"):
+            await self.process(Event(text))
+        self.assertEqual(self.ctx.decision.yes_no.await_count, 4)
+        self.provider.get_audio.assert_not_awaited()
+        await self.process(Event("能不能用语音说一遍", "好的"))
+        self.provider.get_audio.assert_awaited_once_with("好的")
+
     async def test_verified_requests_and_limits(self):
         self.config.update(on_demand_verify_regex=True, trigger_probability=0)
         self.ctx.decision.yes_no.return_value = True

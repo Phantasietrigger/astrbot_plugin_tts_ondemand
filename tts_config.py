@@ -15,9 +15,11 @@ _DEFAULT_RECENT_NOTE = (
 )
 
 READ_PATTERN = r"(?:读|念|朗读|朗诵)(?:一下|一遍|出来|给我听|来听|听听)"
-_DEFAULT_OD_PATTERNS = (
+VOICE_PATTERN = r"(?:用|以|发|来|整)(?:一?[条个段句])?(?:语音|音频|声音)(?:来)?(?:说|讲|读|念|回(?:复)?|回答|发)(?!的话|的时候|起来)"
+SAY_PATTERN = r"说(?:给我听|出来|一遍)"
+DEFAULT_OD_PATTERNS = (
     # 用语音说一下这句话 / 发条语音说 / 用声音念一遍
-    r"(?:用|以|发|来|整)(?:一?[条个段句])?(?:语音|音频|声音)(?:来)?(?:说|讲|读|念|回(?:复)?|回答|发)(?!的话|的时候|起来)",
+    VOICE_PATTERN,
     # 发条语音吧 / 来段语音
     r"(?:发|来)(?:一?[条个段])?(?:语音|音频)",
     # 语音回复我 / 语音说
@@ -25,7 +27,7 @@ _DEFAULT_OD_PATTERNS = (
     # 读一下 / 念一遍 / 念给我听
     READ_PATTERN,
     # 说给我听 / 说出来 / 说一遍
-    r"说(?:给我听|出来|一遍)",
+    SAY_PATTERN,
     # 听听你的声音 / 想听你的声音
     r"听(?:听|一下)?(?:你的|你)?(?:声音|语音)",
     # 用你的声音说
@@ -278,7 +280,7 @@ class SettingsReader:
     def read(self, c) -> Settings:
         keywords = c.get("recent_keywords")
         recent_mode = _as_str(c.get("recent_mode"), "keywords")
-        od_patterns = _as_list(c.get("on_demand_patterns")) or _DEFAULT_OD_PATTERNS
+        od_patterns = _as_list(c.get("on_demand_patterns")) or DEFAULT_OD_PATTERNS
         od_exclude = _as_list(c.get("on_demand_exclude")) or DEFAULT_OD_EXCLUDE
         return Settings(
             enabled=_as_bool(c.get("enabled"), True),
