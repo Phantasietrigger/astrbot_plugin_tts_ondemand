@@ -2,36 +2,42 @@
 
 # TTS 按需语音（astrbot_plugin_tts_ondemand）
 
-给 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 用的 TTS 智能分流插件：**短句按概率转语音，长文发文字；用户点名要语音时可跳过概率**。默认配合 **MiniMax T2A** 使用，支持按情绪调整语气，并能把正文里的语音标签在发文字时自动清掉。
+让 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 在用户说「用语音回复我」时开口。平时可以只发文字，也可以让短回复按概率转成语音。
 
----
+**推荐在 AstrBot 中选用 MiniMax TTS API（`minimax_tts_api`）。只有它支持本插件逐条判断和设置朗读情绪。** 使用其他 TTS 时，按需触发、文本清理、日英翻译和语音记忆仍可用。
 
-## 功能
+[安装](#安装) · [MiniMax 情绪设置](#minimax-情绪设置) · [多语言锚定](#多语言锚定) · [更新日志](CHANGELOG.md)
 
-[更新日志](CHANGELOG.md) · [多语言锚定设置](#多语言锚定)
+## 快速配置（推荐 MiniMax）
 
-- **长短分流**：按“清洗后的文本”判断字数，超过上限直接发文字，不调用 TTS。
-- **概率触发**：普通短句按设定概率转语音。
-- **按需语音（强制）**：用户用自然语言要求语音时，本轮跳过普通字数上限和概率，仍受按需字数上限约束；合成失败时保留文字。
-  - 先用本地规则筛选，明确拒绝语音优先，可开启正则复核。
-  - 正则未命中、但短消息里有语音线索时，可让 AstrBot 判断模型兜底。
-  - 同一轮只判断一次，结果缓存在事件上，不重复消耗。
-- **MiniMax 情绪语气**：把回复里的 `（笑）`、`[sad]` 等标记和情绪关键词转成 MiniMax 的 `voice_setting.emotion` 参数；可选让判断模型在 `happy / sad / angry / fearful / disgusted / surprised / calm / auto` 中挑一个。
-- **严格的 disgusted**：只有出现“恶心 / 想吐 / 反胃”等强反感词才允许触发厌恶语气；判断模型给出的 `disgusted` 选项概率低于门槛时会改用 `auto`，避免把傲娇、吐槽读成嫌恶。
-- **标签清理**：转语音时保留 `(laughs)`、`(sighs)`、`<#0.5#>` 等标签给 MiniMax 发声；发文字时自动剥离，代码块和行内代码不受影响。
-- **情绪提示词开关**：可把一段“语气标签说明”自动追加到系统提示词末尾，不需要手改人设。
-- **语音记忆**：只记录已由适配器接受的语音，被引用时告诉大模型自己说过什么（可在配置中关闭）。如果只发出了字幕、链接等内容，或无法确认语音是否发送，插件会跳过记忆。适配器接受语音不保证客户端已收到。
-- **平台跳过**：可把 `webchat` 等平台加入 `skip_platforms`，该平台完全不参与 TTS。
+1. 在 AstrBot **服务商**中添加 **MiniMax TTS API**，填写密钥，选好语音模型和音色。建议将提供商的情绪设为 `auto`。本插件复用这份配置，无需再填密钥。
+2. 在 AstrBot 开启 **语音回复**，将 **默认文本转语音模型** 设为刚配置的 MiniMax。若会话单独选过 TTS，请确认该会话也已开启语音并选用 MiniMax。
+3. 把 **AstrBot 内置的 TTS 触发概率** 设为 `0`，由插件决定何时发送语音。然后在**本插件**里选择一种用法。
+
+| 想要的效果 | 插件的 `trigger_probability` | 插件的 `on_demand` |
+|---|---|---|
+| 只在用户点名时发语音 | `0` | 开启 |
+| 偶尔主动发语音，点名时也发 | `0.2` | 开启 |
+| 符合条件的短回复都尝试转语音（默认） | `1.0` | 开启 |
+
+试发「用语音回复我，今天过得怎么样？」。默认规则可直接识别这种请求，**无需额外配置判断模型**。普通回复默认上限 80 字，点名请求默认上限 200 字。超长或合成失败时保留文字。
+
+## 两种判断有什么区别？
+
+| 要解决的问题 | 看什么 | 在哪里配置 | 适用范围 |
+|---|---|---|---|
+| 用户要求发语音吗？ | 用户消息，如「读一下这条」 | 按需语音 · `on_demand_use_decision` | 所有 TTS，辅助本地规则识别意图 |
+| 确定要读了，用什么语气？ | 翻译前的助手台词，可选本轮用户消息 | MiniMax 情绪 · `minimax_emotion_judge` | 仅 MiniMax TTS，默认关闭模型判断 |
+
+两项可以共用同一个 AstrBot 判断模型（如 JEV），也可以分别启用。日英翻译另用对话模型。使用其他 TTS 时，即使打开了情绪判断，插件也不会为此调用判断模型或传入情绪参数。
 
 ---
 
 ## 环境要求
 
 - AstrBot `>= 4.29.4`
-- 一个可用的 TTS Provider。默认使用 **MiniMax TTS**（`minimax_tts_api`），也可以为当前会话配置其他 TTS Provider
-- 如果要“按需语音”的自然语言兜底：在 AstrBot 里配置任意 **判断模型 / Decision Provider**（可选）
-
-> 建议把 AstrBot 内置 TTS 的触发概率设为 `0`，统一交给本插件控制。
+- 一个可用的 TTS 提供商，推荐 **MiniMax TTS API**。插件沿用会话选择，不会自动切换提供商。
+- 如需模型辅助识别语音请求或判断 MiniMax 朗读情绪，可在 AstrBot 中配置判断模型（Decision Provider）。
 
 ---
 
@@ -69,6 +75,8 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 
 ## 配置说明（后台可视化调整）
 
+### 通用设置
+
 | 配置项 | 默认 | 说明 |
 |---|---|---|
 | `enabled` | `true` | 插件总开关 |
@@ -88,7 +96,31 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 | `on_demand_decision_provider` | 空 | 指定按需语音的判断模型；留空用默认判断模型 |
 | `on_demand_soft_cues` | 见默认值 | 正则未命中时用于筛选兜底候选 |
 | `skip_platforms` | `[]` | 跳过的平台，例如填 `webchat` |
-| `minimax_emotion` | `true` | MiniMax 情绪合成开关。开启：插件识别情绪并传给 MiniMax；关闭：交给 TTS 模型自己的情绪配置（如 auto）自动判断 |
+| `strip_tags_in_text` | `true` | 发文字时清理语音标签 |
+| `emotion_prompt_enable` | `false` | 给聊天模型追加语气标签说明。请先确认所用 TTS 支持这些标签 |
+| `emotion_prompt` | 见默认值 | 追加的提示词内容 |
+| `voice_memory` | `true` | 记录适配器已接受的语音，方便模型理解引用。仅发出字幕或无法确认时跳过 |
+| `agent_speech_mode` | `all` | Agent 合并回复的朗读方式，可选 `all`、`dedupe`、`final` |
+| `keep_text` | `false` | 转语音时是否同时保留文字 |
+
+其余过滤项（链接、代码块、@、Emoji、Markdown）可按需开关。
+
+### MiniMax 情绪设置
+
+**以下设置仅用于会话选中的 MiniMax TTS API。** 标签提示词和文字清理独立生效。使用其他 TTS 时建议保持标签提示词关闭，避免不支持的音效标签被读出。
+
+| 想要的效果 | 情绪合成开关 | 用判断模型识别情绪 | 判断模型优先 |
+|---|---|---|---|
+| 完全沿用提供商的情绪配置 | 关 | 忽略 | 忽略 |
+| 先看标记，再匹配关键词（默认） | 开 | 关 | 忽略 |
+| 让 JEV 等模型选择情绪或 `auto` | 开 | 开 | 开 |
+| 标记和关键词未命中时才问模型 | 开 | 开 | 关 |
+
+开启情绪合成后，`[sad]` 等方括号标记始终优先。模型优先时会跳过 `（笑）` 等圆括号标记的情绪推断和关键词匹配。模型选择 `auto` 时只移除本次请求的固定情绪。判断失败或超时则沿用提供商设置。
+
+| 配置项 | 默认 | 说明 |
+|---|---|---|
+| `minimax_emotion` | `true` | 允许插件为每条 MiniMax 语音指定情绪 |
 | `minimax_emotion_keywords` | 见默认值 | 格式 `情绪\|关键词,关键词` |
 | `minimax_emotion_judge` | `false` | 只对准备合成的 MiniMax 语音判断情绪 |
 | `minimax_emotion_context` | `false` | 向情绪判断模型提供本轮用户消息（最多 300 字）和可用的群聊或私聊标记 |
@@ -96,17 +128,7 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
 | `minimax_emotion_auto` | `[]` | 指定自动演绎的情绪，每行一个英文名，作用于关键词和模型判断 |
 | `minimax_emotion_judge_provider` | 空 | 指定情绪判断模型；留空用默认判断模型 |
 | `disgusted_min_probability` | `0.8` | disgusted 的选项概率门槛，低于该值时改用 Auto |
-| `disgusted_keywords` | 见默认值 | 允许触发厌恶的强反感词 |
-| `strip_tags_in_text` | `true` | 发文字时清理语音标签 |
-| `emotion_prompt_enable` | `false` | 自动追加“语气标签说明”到系统提示词 |
-| `emotion_prompt` | 见默认值 | 追加的提示词内容 |
-| `voice_memory` | `true` | 记录语音内容 |
-| `agent_speech_mode` | `all` | Agent 合并回复的朗读方式，可选 `all`、`dedupe`、`final` |
-| `keep_text` | `false` | 转语音时是否同时保留文字 |
-
-`trigger_probability` 默认 `1.0`（所有符合条件的普通短句都尝试转语音）；想偶尔听到，可以设为 `0.2`。
-
-其余过滤项（链接、代码块、@、Emoji、Markdown）沿用原有配置，可按需开关。
+| `disgusted_keywords` | 见默认值 | 仅用于关键词匹配，需出现“恶心 / 想吐 / 反胃”等强反感词才允许触发厌恶 |
 
 ---
 
@@ -140,7 +162,7 @@ AstrBot/data/plugins/astrbot_plugin_tts_ondemand/
   ├─ 普通回复按概率抽取，按需语音跳过抽取
   ├─ 并行准备台词与语气
   │   ├─ 开启语言锚定时翻译口语台词，失败则取消判断并保留文字
-  │   └─ 按需用翻译前的回复判断情绪，失败则沿用提供商设置
+  │   └─ 仅 MiniMax 开启情绪合成时，按设置用翻译前的台词选择情绪
   └─ 调用当前 TTS Provider → 成功则发送语音
 ```
 
