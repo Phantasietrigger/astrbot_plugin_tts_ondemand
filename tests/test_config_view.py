@@ -20,6 +20,37 @@ def flatten(config):
 
 
 class ConfigViewTests(unittest.TestCase):
+    def test_local_tester_tracks_current_rules_and_never_returns_model_input(self):
+        cfg = {"on_demand_verify_regex": True, "trigger_probability": 0.45,
+               "on_demand_exclude": ["暂时停用"], "emotion_prompt": "private-template"}
+        for text, reason, judge, fallback, quote in (
+            ("给我发条语音吧", "trigger", True, True, True),
+            ("我给你发条语音，等我一下", "ambiguous", True, False, False),
+            ("只回文字", "refused", False, False, False),
+            ("读一下刚才那句", "trigger", True, True, True),
+            ("今天怀念当年", "none", False, False, False),
+            ("开口哄哄我", "cue", True, False, False),
+            ("暂时停用，发条语音", "excluded", False, False, False),
+            ("/发条语音", "skip", False, False, False),
+        ):
+            with self.subTest(text=text):
+                before = copy.deepcopy(cfg)
+                result = view.preview_intent(text, cfg)
+                self.assertEqual(cfg, before)
+                self.assertEqual(result["reason"], reason)
+                self.assertEqual(result["probability"], .45)
+                self.assertEqual(result["would_judge"], judge)
+                self.assertEqual(result["fallback"], fallback)
+                self.assertEqual(result["read_quote"], quote)
+        cfg.update(on_demand_patterns=["speak now"], on_demand_verify_regex=False)
+        info = view.preview_intent("  SPEAK NOW private-message  ", cfg)
+        self.assertEqual(info["matched"], "SPEAK NOW")
+        self.assertNotIn("private-", json.dumps(info))
+        self.assertTrue(info["fallback"])
+        self.assertFalse(info["would_judge"])
+        self.assertEqual(view.preview_intent("发条语音", {"enabled": False})["reason"], "plugin_off")
+        self.assertEqual(view.preview_intent("发条语音", {"on_demand": False})["reason"], "disabled")
+
     def test_schema_and_runtime_fields_are_covered_once(self):
         keys = [key for group in view.GROUPS.values() for key in group]
         self.assertCountEqual(keys, SCHEMA.keys())
@@ -131,7 +162,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         config = {}
         remove = view.register(self.context, config)
         self.addCleanup(remove)
-        (route, handler, methods, _), = self.context.registered_web_apis
+        (route, handler, methods, _), (test_route, test_handler, test_methods, _) = self.context.registered_web_apis
+        self.assertEqual((test_route, test_methods), (view.TEST_ROUTE, ["POST"]))
         self.assertEqual(route, view.ROUTE)
         self.assertEqual(methods, ["GET"])
         request = Request({"type": "http", "path": route, "method": "GET",
@@ -139,6 +171,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         for username in (None, "", API_KEY_USERNAME_PREFIX + "test"):
             with bind_request_context(PluginRequest(request, username=username)):
                 self.assertEqual((await handler()).status_code, 403)
+                self.assertEqual((await test_handler()).status_code, 403)
         with bind_request_context(PluginRequest(request, username="admin")):
             for enabled in (True, False):
                 config["enabled"] = enabled
@@ -146,6 +179,38 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertIn("no-store", response.headers["cache-control"])
                 self.assertEqual(json.loads(response.body)["data"], view.snapshot(config, SCHEMA))
+
+    async def test_simulation_validates_input_and_never_writes(self):
+        from astrbot.api.web import PluginRequest, bind_request_context
+        from starlette.requests import Request
+
+        config = {"on_demand_verify_regex": True}
+        self.addCleanup(view.register(self.context, config))
+        handler = self.context.registered_web_apis[1][1]
+
+        async def post(body):
+            async def receive():
+                return {"type": "http.request", "body": body}
+
+            request = Request({"type": "http", "path": view.TEST_ROUTE, "method": "POST",
+                               "headers": [], "query_string": b""}, receive)
+            with bind_request_context(PluginRequest(request, username="admin")):
+                return await handler()
+
+        for bad in (None, [], {}, {"text": 1}, {"text": " "}, {"text": "a" * 2001},
+                    {"text": "发条语音", "config": {}}):
+            self.assertEqual((await post(json.dumps(bad).encode())).status_code, 400)
+        self.assertEqual((await post(b"not json")).status_code, 400)
+        self.assertEqual((await post(b"x" * 33000)).status_code, 413)
+        body = json.dumps({"text": "发条语音 private-test"}).encode()
+        for verify in (True, False):
+            config["on_demand_verify_regex"] = verify
+            response = await post(body)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("no-store", response.headers["cache-control"])
+            self.assertNotIn(b"private-test", response.body)
+            self.assertEqual(json.loads(response.body)["data"]["would_judge"], verify)
+            self.assertEqual(config, {"on_demand_verify_regex": verify})
 
     async def test_replacement_and_cleanup_preserve_other_routes(self):
         self.assertIsNone(view.register(object(), {}))
@@ -155,6 +220,6 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             old = view.register(self.context, {})
             current = view.register(self.context, {})
             old()
-            self.assertEqual([r[0] for r in routes], ["/other", view.ROUTE])
+            self.assertEqual([r[0] for r in routes], ["/other", view.ROUTE, view.TEST_ROUTE])
             current()
             self.assertEqual([r[0] for r in routes], ["/other"])

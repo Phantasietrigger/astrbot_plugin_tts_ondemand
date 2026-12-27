@@ -13,4 +13,4 @@ views:
   - name: settings
     target: plugin_page
     title: 语音配置（实验）
-    description: 查看通用设置和 MiniMax 专属情绪判断，核对开关依赖与默认值。只读。
+    description: 查看通用设置和 MiniMax 专属情绪判断，本地模拟语音触发规则。只读，不调用模型。

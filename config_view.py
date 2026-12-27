@@ -6,12 +6,16 @@ import re
 from pathlib import Path
 
 if __package__:
+    from . import voice_intent
     from .tts_config import SettingsReader
 else:
+    import voice_intent
     from tts_config import SettingsReader
 
 
 ROUTE = "/astrbot_plugin_tts_ondemand/settings"
+TEST_ROUTE = "/astrbot_plugin_tts_ondemand/intent-test"
+TEST_LIMIT = 2000
 BASIC = "基础与普通回复"
 INTENT = "按需触发"
 TRANSLATION = "翻译与合成"
@@ -190,8 +194,25 @@ def snapshot(config, schema):
     return {"version": 1, "groups": groups}
 
 
+def preview_intent(text, config):
+    """只运行本地规则，不返回待发送给模型的样本，不读取真实引用或会话。"""
+    cfg = SettingsReader(lambda _: None).read(config)
+    text = text.strip()
+    check = voice_intent.analyze(text, cfg)
+    plan = check.plan
+    candidate = plan.fallback or plan.sample is not None
+    return {
+        "reason": check.reason if cfg.enabled else "plugin_off",
+        "matched": check.matched[:60] + ("…" if len(check.matched) > 60 else ""),
+        "would_judge": plan.sample is not None,
+        "fallback": plan.fallback,
+        "read_quote": candidate and voice_intent.should_read_quote(text, cfg),
+        "probability": cfg.prob,
+    }
+
+
 def register(context, config):
-    """只注册 GET。缺少页面 API 的宿主继续使用原生设置。"""
+    """设置只读，模拟消息仅通过 POST 请求体传入。"""
     register_api = getattr(context, "register_web_api", None)
     routes = getattr(context, "registered_web_apis", None)
     if not callable(register_api) or not isinstance(routes, list):
@@ -202,20 +223,40 @@ def register(context, config):
 
     schema = json.loads(Path(__file__).with_name("_conf_schema.json").read_bytes())
 
-    async def settings():
+    def dashboard_user():
         # 扩展路由也可接受仅有插件权限的 API key。配置预览仅供已登录的面板用户。
         user = request.username
-        if not user or user.startswith(API_KEY_USERNAME_PREFIX):
-            return error_response("请登录 AstrBot 管理面板。", status_code=403)
-        return json_response(
-            {"status": "ok", "data": snapshot(config, schema)},
-            headers={"Cache-Control": "private, no-store"},
-        )
+        return user and not user.startswith(API_KEY_USERNAME_PREFIX)
 
-    register_api(ROUTE, settings, ["GET"], "查看按需语音配置（只读）")
+    def response(data):
+        return json_response({"status": "ok", "data": data}, headers={"Cache-Control": "private, no-store"})
+
+    async def settings():
+        if not dashboard_user():
+            return error_response("请登录 AstrBot 管理面板。", status_code=403)
+        return response(snapshot(config, schema))
+
+    async def intent_test():
+        if not dashboard_user():
+            return error_response("请登录 AstrBot 管理面板。", status_code=403)
+        if len(await request.body()) > 32768:
+            return error_response("模拟消息过长。", status_code=413)
+        payload = await request.json()
+        if not isinstance(payload, dict) or set(payload) != {"text"}:
+            return error_response("只接受一条模拟消息。", status_code=400)
+        text = payload["text"]
+        if not isinstance(text, str) or not text.strip() or len(text) > TEST_LIMIT:
+            return error_response(f"请输入 1 到 {TEST_LIMIT} 字的模拟消息。", status_code=400)
+        return response(preview_intent(text, config))
 
     def remove():
         # 重载时新实例可能已经替换了同名路由，只移除本实例的回调。
-        routes[:] = [entry for entry in routes if entry[1] is not settings]
+        routes[:] = [entry for entry in routes if entry[1] is not settings and entry[1] is not intent_test]
 
+    try:
+        register_api(ROUTE, settings, ["GET"], "查看按需语音配置（只读）")
+        register_api(TEST_ROUTE, intent_test, ["POST"], "本地模拟语音请求（不调用模型）")
+    except Exception:
+        remove()
+        raise
     return remove

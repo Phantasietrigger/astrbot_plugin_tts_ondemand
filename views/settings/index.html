@@ -14,7 +14,12 @@
     #overview { margin: .8rem 0 }
     #overview p:not([hidden]) { display: grid; grid-template-columns: 13rem 1fr; align-items: center; gap: .5rem }
     .tools { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem; margin: .8rem 0 }
-    button, select, input { font: inherit; padding: .25rem .45rem; max-width: 100%; box-sizing: border-box }
+    button, select, input, textarea { font: inherit; padding: .25rem .45rem; max-width: 100%; box-sizing: border-box }
+    #tester { border-block: 1px solid #8886; padding: .65rem 0 }
+    #tester summary { font-weight: bold }
+    #trial { display: block; width: 100%; resize: vertical; margin-top: .3rem }
+    #result dt { font-weight: 600 }
+    #result dd { margin: 0 0 .4rem }
     article { padding: .75rem 0; border-top: 1px solid #8886 }
     .row { display: grid; grid-template-columns: 44% 1fr; gap: .25rem 1rem }
     code { display: block; font-size: .88rem; opacity: .8 }
@@ -37,6 +42,34 @@
   <p>无论选哪种 TTS，插件都能识别语音请求、翻译台词。<strong>情绪判断仅适用于 MiniMax。</strong></p>
   <p class="note">本页只读，展示插件设置，不检测各会话的 TTS。请在 AstrBot 插件设置中修改并保存，再回来刷新。</p>
   <nav id="overview" aria-label="按当前配置查看判断流程"></nav>
+  <details id="tester" hidden>
+    <summary>本地触发测试器</summary>
+    <p class="note" id="trialNote">只把输入的消息发到当前 AstrBot 实例，按已保存的规则模拟。不调用判断模型或 TTS，不写入聊天和记忆。</p>
+    <div class="tools">
+      <label>试用示例
+        <select id="example">
+          <option value="">选择一句话</option>
+          <option>给我发条语音吧</option>
+          <option>我给你发条语音</option>
+          <option>再说一遍刚才的结论</option>
+          <option>今天只回文字</option>
+          <option>把“别发语音”读出来</option>
+          <option>读一下刚才那句</option>
+          <option>我想听听你的意见</option>
+          <option>I already did it</option>
+        </select>
+      </label>
+    </div>
+    <label>模拟用户消息
+      <textarea id="trial" rows="2" maxlength="2000" autocomplete="off" placeholder="输入一句私聊或群聊消息，最多 2000 字"></textarea>
+    </label>
+    <div class="tools">
+      <button id="test" type="button" disabled>本地测试</button>
+      <button id="clear" type="button">清空</button>
+    </div>
+    <div id="result" role="status"></div>
+    <p class="note">假设平台允许、会话已开启语音。仅判断是否按需触发，实际发送还受字数、过滤和合成结果影响。</p>
+  </details>
   <div class="tools">
     <label>查看 <select id="group">
       <option value="">全部设置</option>

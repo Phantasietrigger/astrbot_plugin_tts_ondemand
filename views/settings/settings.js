@@ -7,7 +7,13 @@ const refresh = document.querySelector("#refresh");
 const statusLine = document.querySelector("#status");
 const settings = document.querySelector("#settings");
 const overview = document.querySelector("#overview");
+const tester = document.querySelector("#tester");
+const trial = document.querySelector("#trial");
+const example = document.querySelector("#example");
+const runTest = document.querySelector("#test");
+const result = document.querySelector("#result");
 let groups = [];
+let testId = 0;
 
 function element(tag, text, className) {
   const el = document.createElement(tag);
@@ -111,8 +117,90 @@ function render() {
     : "没有匹配项，请调整筛选条件。";
 }
 
+function resetResult() {
+  testId++;
+  result.replaceChildren();
+  runTest.disabled = !trial.value.trim();
+}
+
+function renderTest(data) {
+  const reasons = {
+    disabled: "按需触发已关闭",
+    plugin_off: "插件总开关已关闭",
+    skip: "命令消息跳过按需判断",
+    refused: "明确要求文字或拒绝语音",
+    excluded: "命中排除规则，跳过按需触发",
+    trigger: "命中明确的语音请求",
+    ambiguous: "命中触发说法，但可能只是在讨论或复述",
+    cue: "只命中短消息中的语音线索",
+    none: "未命中触发说法或可用的短消息线索",
+  };
+  if (!Object.hasOwn(reasons, data?.reason)) throw new Error("invalid result");
+  const normal = data.probability > 0
+    ? "按普通回复处理，符合条件时仍有 " + Number((data.probability * 100).toPrecision(6)) + "% 概率转语音"
+    : "按普通回复处理，普通语音概率为 0%";
+  const local = data.reason === "plugin_off" ? "本插件不处理此消息"
+    : data.reason === "refused" ? "本轮只发文字，跳过普通概率"
+    : data.fallback ? "按需触发，跳过普通概率" : normal;
+  const heading = data.would_judge ? "实际运行时需由判断模型确认" : local;
+  const list = element("dl");
+  function item(label, value) {
+    list.append(element("dt", label), element("dd", value));
+  }
+  item("本地规则", reasons[data.reason] + (data.matched ? " · " + data.matched : ""));
+  item("判断模型", data.would_judge
+    ? (data.reason === "cue" ? "短消息线索兜底" : "正则命中后复核") + "（本次未调用）"
+    : "跳过");
+  if (data.would_judge) {
+    item("模型确认", "按需触发，跳过普通概率");
+    item("模型否定", normal);
+    item("超时或服务不可用", local);
+  }
+  item("引用朗读", data.read_quote ? "若触发成功且有可读引用，将附上引用内容" : "不附加引用内容");
+  result.replaceChildren(element("strong", heading), list);
+}
+
+async function testIntent() {
+  const text = trial.value.trim();
+  if (!text) return;
+  const id = ++testId;
+  runTest.disabled = true;
+  result.textContent = "正在检查本地规则…";
+  let timer;
+  try {
+    const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
+    const data = await Promise.race([
+      bridge.apiPost("intent-test", {text}),
+      new Promise((_, reject) => { timer = setTimeout(reject, 10000); }),
+    ]);
+    if (id === testId) renderTest(data);
+  } catch {
+    if (id === testId) result.textContent = "测试失败，请刷新配置后重试。";
+  } finally {
+    clearTimeout(timer);
+    if (id === testId) runTest.disabled = false;
+  }
+}
+
+example.addEventListener("change", () => {
+  trial.value = example.value;
+  resetResult();
+});
+trial.addEventListener("input", () => {
+  example.value = "";
+  resetResult();
+});
+runTest.addEventListener("click", testIntent);
+document.querySelector("#clear").addEventListener("click", () => {
+  trial.value = example.value = "";
+  resetResult();
+  trial.focus();
+});
+
 async function load() {
   const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
+  tester.hidden = true;
+  resetResult();
   groups = [];
   overview.replaceChildren();
   settings.replaceChildren();
@@ -132,6 +220,7 @@ async function load() {
       throw new Error("unsupported response");
     }
     showGroups(data.groups);
+    tester.hidden = !bridge.apiPost;
   } catch {
     groups = [];
     overview.replaceChildren();
