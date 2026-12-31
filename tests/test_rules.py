@@ -12,6 +12,33 @@ from tts_config import SettingsReader, capture_segments
 
 
 class ConfigTests(unittest.TestCase):
+    def test_judgment_defaults_and_explicit_legacy_values(self):
+        reader = SettingsReader(self.fail)
+        cfg = reader.read({})
+        self.assertTrue(cfg.od_verify_regex and cfg.emo_judge and cfg.emo_judge_first)
+        self.assertFalse(cfg.emo_context)
+        self.assertEqual(cfg.od_decision_threshold, .6)
+        for text in ("乱，出个声看看", "吱个声", "帮我看看声卡"):
+            self.assertEqual(voice_intent.plan(text, cfg), voice_intent.IntentPlan(False, text))
+        for text in ("别出声", "声" * 81):
+            self.assertEqual(voice_intent.plan(text, cfg), voice_intent.IntentPlan(False))
+        for cues in ([], ["出声"], ["自定义"]):
+            saved = reader.read(dict(on_demand_verify_regex=False, minimax_emotion_judge=False,
+                                     on_demand_soft_cues=cues))
+            self.assertFalse(saved.od_verify_regex)
+            self.assertFalse(saved.emo_judge)
+            self.assertEqual(list(saved.od_soft_cues), cues)
+            self.assertIsNone(voice_intent.plan("吱个声", saved).sample)
+
+    def test_non_finite_legacy_numbers_use_safe_defaults(self):
+        reader = SettingsReader(self.fail)
+        for invalid in ("NaN", "inf", float("-inf"), float("inf")):
+            settings = reader.read(dict(tts_timeout=invalid, anchor_timeout=invalid,
+                                        min_chars=invalid, disgusted_min_probability=invalid))
+            self.assertEqual((settings.tts_timeout, settings.anchor_timeout), (30, 30))
+            self.assertEqual((settings.min_chars, settings.disgust_min), (1, .8))
+        self.assertEqual(reader.read({"tts_timeout": "0"}).tts_timeout, 0)
+
     def test_missing_config_matches_schema_defaults(self):
         path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
         schema = json.loads(path.read_text("utf-8-sig"))
@@ -44,6 +71,32 @@ class ConfigTests(unittest.TestCase):
 
 
 class IntentTests(unittest.TestCase):
+    def test_group_nickname_aliases_are_literal_and_bounded(self):
+        cfg = SettingsReader(self.fail).read({
+            "on_demand_group_names": [" 小白 ", None, 12, "", "  ", "Ran", "A+B", "Ran"],
+        })
+        self.assertEqual(cfg.od_group_names, ("小白", "Ran", "A+B"))
+        other = voice_intent.GroupTargets("其他群成员")
+        for name in ("小白", "ＲＡＮ", "请ran读", "rAn", "A+B", "机器人", "BOT", "小助手"):
+            self.assertFalse(other.for_others(name, cfg.od_group_names), name)
+        for name in ("Randy", "Ran88", "ran_2", "bRand", "aab", "4ran", "robotics"):
+            self.assertTrue(other.for_others(name, cfg.od_group_names), name)
+        self.assertTrue(other.for_others("Randy", ("Ran",)))
+
+    def test_group_legacy_settings_and_full_text_name_protection(self):
+        cfg = SettingsReader(self.fail).read({"on_demand_verify_regex": True})
+        self.assertEqual(cfg.od_group_names, ())
+        other = voice_intent.GroupTargets("其他群成员")
+        self.assertEqual(voice_intent.analyze("发条语音", cfg, other).reason, "other_member")
+        self.assertEqual(voice_intent.analyze("今天只回文字", cfg, other).reason, "refused")
+        text = "发条语音" + "啊" * 220 + "机器人" + "哦" * 220
+        plan = voice_intent.plan(text, cfg, other)
+        self.assertEqual(len(plan.sample), 300)
+        question, state = voice_intent.decision_request(plan.sample, cfg, other)
+        self.assertIn("你是群里的助手。", question)
+        self.assertEqual(state["assistant_nickname"], "")
+        self.assertEqual(state["assistant_aliases"], "")
+
     def test_builtin_mentions_do_not_force_even_on_timeout(self):
         reader = SettingsReader(self.fail)
         for verify in (True, False):
@@ -128,8 +181,8 @@ class IntentTests(unittest.TestCase):
     def test_verification_only_sends_bounded_sample(self):
         reader = SettingsReader(self.fail)
         msg = "发条语音吧" + "好" * 200 + "中间内容" + "啊" * 200
-        local = voice_intent.plan(msg, reader.read({}))
-        verified = voice_intent.plan(msg, reader.read({"on_demand_verify_regex": True}))
+        local = voice_intent.plan(msg, reader.read({"on_demand_verify_regex": False}))
+        verified = voice_intent.plan(msg, reader.read({}))
         self.assertTrue(local.fallback and verified.fallback)
         self.assertIsNone(local.sample)
         self.assertEqual(verified.sample, msg[:150] + "…" + msg[-149:])
@@ -144,10 +197,18 @@ class IntentTests(unittest.TestCase):
 
 
 class EmotionTests(unittest.TestCase):
+    def test_invalid_disgusted_probability_never_forces_emotion(self):
+        cfg = SettingsReader(self.fail).read({})
+        for value in (True, None, "unknown", float("nan"), float("inf"), -1, 1.1):
+            result = emotion_rules.resolve("disgusted", value, cfg)
+            self.assertTrue(result.invalid_probability)
+            self.assertEqual(result.selected, "auto")
+        self.assertEqual(emotion_rules.resolve("disgusted", "0.8", cfg).selected, "disgusted")
+
     def test_low_confidence_boundary_and_override(self):
         cfg = SettingsReader(self.fail).read({"minimax_emotion_auto": ["sad"]})
         low = emotion_rules.resolve("disgusted", 0.79, cfg)
-        self.assertEqual((low.selected, low.low_probability), ("auto", 0.79))
+        self.assertEqual((low.choice, low.selected, low.low_probability), ("disgusted", "auto", 0.79))
         self.assertEqual(emotion_rules.resolve("disgusted", 0.8, cfg).selected, "disgusted")
         self.assertEqual(emotion_rules.resolve("sad", None, cfg).selected, "auto")
         self.assertEqual(emotion_rules.resolve("auto", None, cfg).selected, "auto")
@@ -193,6 +254,23 @@ class DiagnosticsTests(unittest.TestCase):
 
 
 class TranslationTests(unittest.TestCase):
+    def test_german_and_korean_scripts_and_effects(self):
+        for lang, good, bad, reason in (
+            ("德语", "Grüße [[T1]] aus Köln!", ["你好", "한글", "123"], "expected_german"),
+            ("韩语", "안녕 [[T1]] 친구야!", ["hello", "中文", "안녕你好"], "expected_korean"),
+        ):
+            req = voice_translation.prepare("你好<#0.4#>朋友", lang)
+            self.assertIn(lang, req.system_prompt)
+            self.assertEqual(voice_translation.validate(req, good), good.replace("[[T1]]", "<#0.4#>"))
+            for wrong in bad:
+                with self.assertRaisesRegex(diagnostics.TranslationRejected, reason):
+                    voice_translation.validate(req, wrong + "[[T1]]")
+            with self.assertRaisesRegex(diagnostics.TranslationRejected, "changed_markers"):
+                voice_translation.validate(req, good.replace("[[T1]]", ""))
+        for lang, line in (("德语", "Übersetzung: Hallo!"), ("韩语", "번역：안녕!")):
+            with self.assertRaisesRegex(diagnostics.TranslationRejected, "unexpected_markup"):
+                voice_translation.validate(voice_translation.prepare("你好", lang), line)
+
     def test_preserve_effect_order_and_reject_extra_tags(self):
         request = voice_translation.prepare("嘿(laughs)<#0.4#>你好", "英语")
         self.assertEqual(request.prompt, "嘿[[T1]][[T2]]你好")

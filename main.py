@@ -4,7 +4,7 @@ import random
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import astrbot.api.message_components as Comp
@@ -28,6 +28,7 @@ if __package__:
         speech_text,
         tts_config,
         voice_intent,
+        voice_preview,
         voice_synthesis,
         voice_translation,
     )
@@ -41,6 +42,7 @@ else:  # 单文件加载入口（例如离线测试）
     import speech_text
     import tts_config
     import voice_intent
+    import voice_preview
     import voice_synthesis
     import voice_translation
     from tts_config import Settings, SettingsReader
@@ -48,9 +50,7 @@ else:  # 单文件加载入口（例如离线测试）
 
 _PLUGIN_NAME = "astrbot_plugin_tts_ondemand"
 
-_EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]+")
 _SPACES = re.compile(r"\s+")
-_SPEAKABLE = re.compile(r"\w")  # 至少有一个字母/数字/汉字，否则没东西可读
 
 # 消息链里真正的 @ 组件（At / AtAll）。用 getattr 兼容不同版本。
 _AT_TYPES = tuple(t for t in (getattr(Comp, "At", None), getattr(Comp, "AtAll", None)) if t)
@@ -90,7 +90,7 @@ _OD_STATE_KEY = "_tts_by_length_on_demand"  # 事件上记录“本轮用户点�
 _TEXT_ONLY_KEY = "_tts_ondemand_text_only"
 _SESSION_KEY = "_tts_ondemand_session_enabled"
 _PENDING_VOICE = "_tts_ondemand_pending_voice"
-_DECISION_TIMEOUT = 3.0
+_DECISION_TIMEOUT = voice_intent.DECISION_TIMEOUT
 _OD_DECISION_LOCK = "_tts_ondemand_decision_lock"
 _OD_DECISION_KEY = "_tts_by_length_od_decision"  # 判断模型的结论缓存，避免同一轮重复调用
 
@@ -122,33 +122,7 @@ class _Quoted:
 
 
 # ---------- 文本处理 ----------
-def _prepare(raw: str, cfg: Settings) -> tuple:
-    """把原文整理成适合朗读的文本。
-
-    返回 (朗读文本, 提取到的链接, 原文是否含代码块, 正文里是否有文本形式的 @)。
-    长度判断也基于朗读文本，所以很长的链接不会让短回复变成"长文本"。
-    """
-    text = raw
-
-    text, count = speech_text.FENCE.subn(" ", text)
-    has_code = count > 0
-    text, urls = speech_text.extract_links(text, cfg.filter_url)
-
-    # 先检测再过滤：检测结果交给上层决定要不要整条发文字
-    has_at = bool(speech_text.AT_TEXT.search(text))
-    if cfg.strip_at_text:
-        text = speech_text.AT_TEXT.sub("", text)
-
-    if cfg.cleanup_markdown:
-        text = speech_text.clean_format(text)
-    if cfg.strip_emoji:
-        text = _EMOJI.sub("", text)
-
-    for pattern in cfg.patterns:
-        text = pattern.sub("", text)
-
-    text = _SPACES.sub(" ", text).strip()
-    return text, urls, has_code, has_at
+_prepare = speech_text.prepare
 
 
 # ---------- 引用 / 语音记忆的小工具 ----------
@@ -160,6 +134,25 @@ def _call_str(obj, name: str) -> str:
         return str(fn() or "")
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _translation_allowed(event: AstrMessageEvent, whitelist: tuple[str, ...]) -> bool:
+    if not whitelist:
+        return True
+    group = _clean_id(_call_str(event, "get_group_id"))
+    if group:
+        target = ("群聊", group)
+    else:
+        try:
+            if not event.is_private_chat():
+                return False
+        except Exception:
+            return False
+        sender = _clean_id(_call_str(event, "get_sender_id"))
+        if not sender:
+            return False
+        target = ("私聊", sender)
+    return any(tts_config.anchor_target(row) == target for row in whitelist)
 
 
 def _chat_key(event: AstrMessageEvent) -> str:
@@ -188,6 +181,58 @@ def _clean_id(value) -> str:
 
 def _plain_text(chain) -> str:
     return "".join((getattr(c, "text", "") or "") for c in chain if isinstance(c, Comp.Plain)).strip()
+
+
+def _group_intent(event, text: str) -> tuple[str, voice_intent.GroupTargets | None]:
+    """保留平台处理过的正文，只从顶层消息段提取群聊对象。"""
+    private = getattr(event, "is_private_chat", None)
+    message = getattr(event, "message_obj", None)
+    try:
+        if callable(private):
+            if private():
+                return text, None
+        elif not _clean_id(_call_str(event, "get_group_id") or getattr(message, "group_id", None)):
+            return text, None
+        messages = getattr(event, "get_messages", None)
+        chain = messages() if callable(messages) else getattr(message, "message", None)
+    except Exception:
+        return text, None
+    self_id = _clean_id(_call_str(event, "get_self_id") or getattr(message, "self_id", None))
+
+    def who(uid):
+        if not uid or not self_id:
+            return "未知"
+        return "助手" if uid == self_id else "其他群成员"
+
+    mentions, replies = set(), set()
+    for part in chain or ():
+        if isinstance(part, _AT_TYPES):
+            uid = _clean_id(getattr(part, "qq", None))
+            if uid == "all" or isinstance(part, getattr(Comp, "AtAll", ())):
+                mentions.add("全体成员")
+            else:
+                mentions.add(who(uid))
+            # OneBot 的 at_info 可在 message_str 中拼入 @昵称(账号)。
+            if uid:
+                text = text.replace(f"@{getattr(part, 'name', '')}({uid})", " ")
+        elif _REPLY_TYPE and isinstance(part, _REPLY_TYPE):
+            replies.add(who(_clean_id(getattr(part, "sender_id", None))))
+
+    if "未知" in mentions:
+        mention = "未知"
+    elif "全体成员" in mentions:
+        mention = "全体成员"
+    elif len(mentions) > 1:
+        mention = "助手及其他群成员"
+    else:
+        mention = next(iter(mentions), "无")
+    reply = next(iter(replies), "无") if len(replies) <= 1 else "未知"
+    # 框架可提前从正文移除昵称形式的唤醒词，仅在本地用于防误拦。
+    getter = getattr(event, "get_extra", None)
+    prefix = getter("_consumed_wake_prefix") if callable(getter) else ""
+    return text.strip(), voice_intent.GroupTargets(
+        mention, reply, prefix if isinstance(prefix, str) else ""
+    )
 
 
 def _first_reply(event: AstrMessageEvent):
@@ -360,19 +405,19 @@ class TTSLengthGate(Star):
         )
         return voice_translation.validate(request, reply.completion_text)
 
-    async def _prepare_voice(self, event, original, cfg, emotion, minimax):
+    async def _prepare_voice(self, event, original, cfg, emotion, minimax, *, trace=None):
         """翻译失败时立即收回判断任务。判断失败不阻止译文合成。"""
         if not minimax or not cfg.emo_enable:
             emotion = ""
         judge = minimax and cfg.emo_enable and not emotion and cfg.emo_judge
         if cfg.anchor_language == "关闭":
             if judge:
-                emotion = await self._judge_emotion(event, original, cfg)
+                emotion = await self._judge_emotion(event, original, cfg, trace=trace)
             return original, emotion
 
-        task = asyncio.create_task(self._judge_emotion(event, original, cfg)) if judge else None
+        task = asyncio.create_task(self._judge_emotion(event, original, cfg, trace=trace)) if judge else None
         provider_id = cfg.anchor_provider
-        started = time.monotonic()
+        started = time.perf_counter()
 
         async def translate():
             nonlocal provider_id
@@ -386,13 +431,18 @@ class TTSLengthGate(Star):
             try:
                 spoken = await asyncio.wait_for(translate(), timeout=cfg.anchor_timeout or None)
             except Exception as exc:
+                if trace is not None:
+                    trace["translation_error"] = diagnostics.preview_translation_error(exc)
                 logger.warning(diagnostics.translation_failure(
-                    exc, cfg.anchor_language, provider_id, time.monotonic() - started, cfg.anchor_timeout
+                    exc, cfg.anchor_language, provider_id, time.perf_counter() - started, cfg.anchor_timeout
                 ))
                 return None
+            finally:
+                if trace is not None:
+                    trace["timings_ms"]["translation"] = diagnostics.elapsed_ms(started)
             logger.debug(
                 f"[tts_ondemand] {cfg.anchor_language}翻译完成，提供商 {provider_id}，"
-                f"耗时 {time.monotonic() - started:.3f}s"
+                f"耗时 {time.perf_counter() - started:.3f}s"
             )
             if task is not None:
                 emotion = await task
@@ -487,26 +537,11 @@ class TTSLengthGate(Star):
         if candidate is not None and candidate != raw:
             spoken = _prepare(candidate, cfg)[0]
 
-        if has_code and cfg.skip_if_code:
-            logger.debug("[tts_ondemand] 含代码块，直接发文字")
-            return None
-
-        if not force:
-            if cfg.skip_if_at and has_at:
-                logger.debug("[tts_ondemand] 正文含 @ 文本，直接发文字")
-                return None
-            if urls and cfg.url_action == "send_text":
-                logger.debug("[tts_ondemand] 含链接且 url_action=send_text，直接发文字")
-                return None
-        if not _SPEAKABLE.search(emotion_rules.strip_voice_tags(spoken)):
-            return None
-
-        length = len(emotion_rules.strip_voice_tags(spoken).strip())
-        limit = cfg.od_max_chars if force else cfg.max_chars
-        if limit > 0 and length > limit:
-            logger.debug(f"[tts_ondemand] {length} > {limit} 字，直接发文字")
-            return None
-        if not force and length < cfg.min_chars:
+        blocked = speech_text.reply_block(
+            cfg, force, emotion_rules.strip_voice_tags(spoken), urls, has_code, has_at
+        )
+        if blocked:
+            logger.debug(f"[tts_ondemand] {blocked}")
             return None
         return _Plan(raw=raw, spoken=spoken, urls=urls)
 
@@ -528,12 +563,14 @@ class TTSLengthGate(Star):
 
     # ---------- 用 AstrBot 判断模型识别情绪（可选，省主模型 Token） ----------
     async def _judge_emotion(
-        self, event: AstrMessageEvent, text: str, cfg: Settings
+        self, event: AstrMessageEvent, text: str, cfg: Settings, *, trace=None
     ) -> str:
         """auto 表示主动移除固定情绪，空串表示判断不可用，沿用提供商配置。"""
-        started = time.monotonic()
+        started = time.perf_counter()
         decision = getattr(self.context, "decision", None)
         if decision is None:
+            if trace is not None:
+                trace["judge_error"] = "未加载判断服务"
             return ""
         try:
             message = scene = ""
@@ -550,6 +587,18 @@ class TTSLengthGate(Star):
             result = emotion_rules.resolve(
                 getattr(answer, "choice", ""), getattr(answer, "probability", None), cfg
             )
+            if trace is not None:
+                trace["choice"] = result.choice
+                for name in ("probability", "confidence"):
+                    value = getattr(answer, name, None)
+                    if type(value) in (int, float) and 0 <= value <= 1:
+                        trace[name] = value
+                if result.low_probability is not None:
+                    trace["low_threshold"] = cfg.disgust_min
+                if result.invalid_probability:
+                    trace["invalid_probability"] = True
+            if result.invalid_probability:
+                logger.info("[tts_ondemand] disgusted 缺少有效选项概率，改用 auto")
             if result.low_probability is not None:
                 logger.info(
                     f"[tts_ondemand] disgusted 选项概率 {result.low_probability:g} "
@@ -557,12 +606,17 @@ class TTSLengthGate(Star):
                 )
             logger.debug(
                 f"[tts_ondemand] 情绪判断选择 {result.choice}，应用 {result.selected}，"
-                f"耗时 {time.monotonic() - started:.3f}s"
+                f"耗时 {time.perf_counter() - started:.3f}s"
             )
             return result.selected
         except Exception as exc:  # noqa: BLE001  情绪判断失败不影响出音
-            logger.warning(diagnostics.emotion_failure(exc, time.monotonic() - started, _DECISION_TIMEOUT))
+            if trace is not None:
+                trace["judge_error"] = "判断超时" if isinstance(exc, asyncio.TimeoutError) else "判断失败"
+            logger.warning(diagnostics.emotion_failure(exc, time.perf_counter() - started, _DECISION_TIMEOUT))
             return ""
+        finally:
+            if trace is not None:
+                trace["timings_ms"]["emotion"] = diagnostics.elapsed_ms(started)
 
     # ---------- 内置 TTS 冲突告警 ----------
     async def _warn_builtin_tts_once(self, event: AstrMessageEvent) -> None:
@@ -687,27 +741,25 @@ class TTSLengthGate(Star):
 
         result = event.get_result()
         if result is None or not result.chain:
-            return
-
-        if cfg.only_llm:
-            is_llm = getattr(result, "is_llm_result", None)
-            if callable(is_llm) and not is_llm():
-                return
+            return False
 
         segments = ()
-        if cfg.agent_speech_mode != "all":
-            is_llm = getattr(result, "is_llm_result", None)
-            if callable(is_llm) and is_llm():
+        check = getattr(result, "is_llm_result", None)
+        if callable(check) and (cfg.only_llm or cfg.agent_speech_mode != "all"):
+            is_llm = check()
+            if cfg.only_llm and not is_llm:
+                return False
+            if is_llm and cfg.agent_speech_mode != "all":
                 segments = event.get_extra(_SEGMENTS_KEY) or ()
         plan = self._decide(result.chain, cfg, force=force, segments=segments)
         if plan is None:
             if force:
                 logger.info("[tts_ondemand] 按需语音：本轮没有可朗读内容或超过上限，保持文字")
-            return
+            return False
 
         # 同一条结果已经有人在合成（并发重复调用）：交给先到的那个，这里不动它
         if getattr(result, _CLAIM_ATTR, False):
-            return
+            return False
 
         # 显式标记优先，模型优先模式跳过关键词。即使关闭情绪合成也要清理标记。
         emotion, spoken = emotion_rules.detect(plan.spoken, cfg)
@@ -719,10 +771,10 @@ class TTSLengthGate(Star):
             logger.info(f"[tts_ondemand] 本轮已转过相同内容的语音，重复回复处理方式：{cfg.dedupe}")
             if cfg.dedupe != "keep_text":
                 self._drop_duplicate(event, result)
-            return
+            return False
 
         if not force and cfg.prob < 1.0 and random.random() >= cfg.prob:
-            return
+            return False
 
         # 先占位再合成：合成要几秒，这期间进来的重复调用能看到标记
         try:
@@ -741,6 +793,14 @@ class TTSLengthGate(Star):
             if provider is None:
                 return False
             ptype = voice_synthesis.provider_type(provider)
+            # 生成过程中可能切换提供商，避免其他引擎把音效名称念出来。
+            if cfg.emo_prompt_enable and not voice_synthesis.supports_voice_tags(provider):
+                original = emotion_rules.EFFECT_TAG.sub("", original).strip()
+                if not original:
+                    return False
+            # 同一份会话配置同时控制翻译和 MiniMax 语言参数，不影响其他并发会话。
+            if cfg.anchor_language != "关闭" and not _translation_allowed(event, cfg.anchor_whitelist):
+                cfg = replace(cfg, anchor_language="关闭")
             prepared = await self._prepare_voice(
                 event, original, cfg, emotion, ptype == "minimax_tts_api"
             )
@@ -847,11 +907,15 @@ class TTSLengthGate(Star):
             self._remember(event, pending.spoken, self._settings())
 
     async def initialize(self):
+        if self._maintenance is not None and not self._maintenance.done():
+            return
+        self._flush.clear()
         self._maintenance = asyncio.create_task(self._prune_loop())
         try:
-            self._remove_view = config_view.register(self.context, self.config)
+            studio = voice_preview.Studio(self.context, self._prepare_voice, self._synth)
+            self._remove_view = config_view.register(self.context, self.config, studio)
         except Exception as exc:
-            logger.warning(f"[tts_ondemand] 配置预览不可用，仍可使用原生设置：{type(exc).__name__}")
+            logger.warning(f"[tts_ondemand] 实验配置页不可用，仍可使用原生设置：{type(exc).__name__}")
 
     async def _prune_loop(self):
         while True:
@@ -911,8 +975,11 @@ class TTSLengthGate(Star):
     async def terminate(self):
         """插件卸载 / 重载时把还没落盘的记录写掉。"""
         if self._remove_view is not None:
-            self._remove_view()
+            saving = self._remove_view()
             self._remove_view = None
+            if saving is not None:
+                # 已开始的原子写入必须在新实例读取配置前结束。
+                await asyncio.gather(saving, return_exceptions=True)
         if self._maintenance is not None:
             self._maintenance.cancel()
             await asyncio.gather(self._maintenance, return_exceptions=True)
@@ -930,7 +997,7 @@ class TTSLengthGate(Star):
             logger.warning(f"[tts_ondemand] 退出时保存语音记录失败: {exc}")
 
     # ---------- 按需语音：状态与意图识别 ----------
-    async def _judge_voice_request(self, event, text: str, cfg: Settings, fallback=False) -> bool:
+    async def _judge_voice_request(self, event, text: str, cfg: Settings, fallback=False, group=None) -> bool:
         # 并发钩子复用同一轮的判定。锁随事件回收，不阻塞不同群聊。
         lock = event.get_extra(_OD_DECISION_LOCK)
         if lock is None:
@@ -939,11 +1006,11 @@ class TTSLengthGate(Star):
         async with lock:
             cached = event.get_extra(_OD_DECISION_KEY)
             if cached is None:
-                cached = await self._ask_intent(text, cfg, fallback)
+                cached = await self._ask_intent(text, cfg, fallback, group)
                 event.set_extra(_OD_DECISION_KEY, cached)
             return cached
 
-    async def _ask_intent(self, text: str, cfg: Settings, fallback: bool) -> bool:
+    async def _ask_intent(self, text: str, cfg: Settings, fallback: bool, group=None) -> bool:
         """用 AstrBot 的判断模型（Decision Provider）判断是否在要语音。
 
         复核或兜底共用一个事件级结果。明确的否定结论不能被本地规则覆盖。
@@ -953,14 +1020,17 @@ class TTSLengthGate(Star):
             return fallback
         started = time.monotonic()
         try:
+            question, state = voice_intent.decision_request(text, cfg, group)
             call = decision.yes_no(
-                voice_intent.QUESTION,
-                state={"user_message": text},
+                question,
+                state=state,
                 threshold=cfg.od_decision_threshold,
                 provider_id=cfg.od_decision_provider or None,
                 default=None,
             )
-            result = bool(await asyncio.wait_for(call, timeout=_DECISION_TIMEOUT))
+            result = await asyncio.wait_for(call, timeout=_DECISION_TIMEOUT)
+            if type(result) is not bool:
+                return fallback
             logger.debug(f"[tts_ondemand] 语音意图判断={result}，耗时 {time.monotonic() - started:.3f}s")
             return result
         except Exception as exc:
@@ -998,6 +1068,7 @@ class TTSLengthGate(Star):
             return
         try:
             text = (getattr(event, "message_str", "") or "").strip()
+            text, group = _group_intent(event, text)
             if not text or text.startswith("/"):
                 return
             if voice_intent.text_only(text):
@@ -1005,10 +1076,10 @@ class TTSLengthGate(Star):
                 return
             if not await self._session_enabled(event, cfg):
                 return
-            plan = voice_intent.plan(text, cfg)
+            plan = voice_intent.plan(text, cfg, group)
             hit = plan.fallback
             if plan.sample is not None:
-                hit = await self._judge_voice_request(event, plan.sample, cfg, plan.fallback)
+                hit = await self._judge_voice_request(event, plan.sample, cfg, plan.fallback, group)
             if not hit:
                 return
             self._set_on_demand_flag(event, True)
@@ -1039,16 +1110,30 @@ class TTSLengthGate(Star):
         except Exception as exc:  # noqa: BLE001  语音记忆出任何问题都不能影响正常对话
             logger.warning(f"[tts_ondemand] 补充语音上下文失败（已忽略）: {exc}")
 
-    @filter.on_llm_request()
+    @filter.on_llm_request(priority=-10)
     async def inject_emotion_prompt(self, event: AstrMessageEvent, req):
-        """可选：把「语气标签说明」自动追加到系统提示词后面。"""
+        """按需识别之后再检查会话能力，不为标签单独调用判断模型。"""
         cfg = self._settings()
         if not cfg.enabled or not cfg.emo_prompt_enable:
             return
-        if event.get_platform_name() in cfg.skip_platforms:
-            return
         try:
-            _append_system(req, cfg.emo_prompt)
+            if event.get_platform_name() in cfg.skip_platforms or event.get_extra("action_type") == "live":
+                return
+            if cfg.prob == 0 and not self._on_demand_flag(event):
+                return
+            text = getattr(event, "message_str", "") or ""
+            if event.get_extra(_TEXT_ONLY_KEY) or voice_intent.text_only(text) or agent_speech.VERBATIM.search(text):
+                return
+            # 流式消息可能在发送前清理钩子之前已经显示给用户。
+            streaming = event.get_extra("enable_streaming")
+            if streaming is None:
+                conf = self.context.get_config(umo=event.unified_msg_origin)
+                streaming = conf.get("provider_settings", {}).get("streaming_response", False)
+            if streaming or not await self._session_enabled(event, cfg):
+                return
+            provider = await self._tts_provider(event)
+            if provider is not None and voice_synthesis.supports_voice_tags(provider):
+                _append_system(req, cfg.emo_prompt)
         except Exception as exc:  # noqa: BLE001  追加提示词失败不能影响正常对话
             logger.warning(f"[tts_ondemand] 追加语气提示词失败（已忽略）: {exc}")
 

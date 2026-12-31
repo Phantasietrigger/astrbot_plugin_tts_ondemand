@@ -36,9 +36,17 @@
     "options": [
       "关闭",
       "日语",
-      "英语"
+      "英语",
+      "德语",
+      "韩语"
     ],
-    "hint": "关闭时朗读原文。选择目标语言后，仅在确定发送语音时翻译为口语台词；失败则发原文。字数上限按翻译前计算。"
+    "hint": "建议在 AstrBot 的 TTS 提供商中选择支持目标语言的音色，并将语言设为对应语种。混用多种语言时可选自动识别。关闭时朗读原文。仅在确定发送语音时翻译，失败则保留原文。字数上限按翻译前计算。"
+  },
+  "anchor_whitelist": {
+    "type": "list",
+    "description": "【多语言锚定】翻译白名单",
+    "default": [],
+    "hint": "留空时所有会话都可翻译。每行填一个群号（如 123456）、群聊:群ID 或 私聊:用户ID。填写后只翻译名单内的会话，其余照常朗读原文。按会话类型和 ID 精确匹配，不区分平台。手动试听与完整模拟不受限制。"
   },
   "anchor_provider": {
     "type": "string",
@@ -121,7 +129,7 @@
     "type": "string",
     "default": "all",
     "options": ["all", "dedupe", "final"],
-    "hint": "all 全部朗读（默认）｜dedupe 合并相邻重复片段｜final 仅朗读最终回复。仅适用于非流式且已合并中间消息的 Agent。final 会省略中间步骤里的信息，建议同时开启保留文字。无法核对边界时仍全部朗读。"
+    "hint": "all 全部朗读（默认）｜dedupe 相邻片段去重，连续相同的片段只读一次｜final 只读最终回复。需在 AstrBot 关闭流式回复并开启中间消息缓冲。final 会略过中间步骤，建议同时保留文字。无法区分片段时仍全部朗读。"
   },
   "dedupe_same_event": {
     "description": "同一轮对话里重复的回复怎么处理",
@@ -144,7 +152,7 @@
     "description": "跳过的平台名",
     "type": "list",
     "default": [],
-    "hint": "例如 webchat、telegram；这些平台不做语音判断或合成，仍遵循文字标签清理开关。"
+    "hint": "例如 webchat、telegram；这些平台不做语音判断或合成，仍会按文字清理规则隐藏语音标签。"
   },
   "voice_memory": {
     "description": "【语音记忆】记录发出的语音内容",
@@ -289,17 +297,23 @@
     "default": true,
     "hint": "用户引用一条消息、只说了「把这条读一下」时，把被引用的内容直接写进提示词，让大模型原样朗读。"
   },
+  "on_demand_group_names": {
+    "description": "【按需语音】群聊机器人昵称和别名",
+    "type": "list",
+    "default": [],
+    "hint": "每项一个名字，第一项为主昵称，其余为别名。仅 @ 其他人时，正文点名机器人仍会继续判断。留空只识别“助手”“机器人”等通用称呼。群聊调用判断模型时会附上这些名字和 @、回复的对象类别，请勿填写账号或隐私信息。"
+  },
   "on_demand_use_decision": {
     "description": "【按需语音】用判断模型识别语音请求",
     "type": "bool",
     "default": true,
-    "hint": "所有 TTS 均可用。判断用户有没有要求语音回复。正则未命中但短消息有语音线索时可交给模型，也可另开正则复核。关闭后只用本地规则。"
+    "hint": "配置了判断模型后建议开启，适用于所有 TTS。正则没匹配到时，将含语音线索的短消息交给模型，识别更口语化的请求。关闭后只用本地规则。"
   },
   "on_demand_verify_regex": {
     "description": "【按需语音】正则命中后用判断模型复核",
     "type": "bool",
-    "default": false,
-    "hint": "需开启语音请求的模型判断。向判断服务发送本轮触发消息（最多 300 字，不附引用链或历史）。否定结果不强制语音，明确拒绝始终只发文字。超时或无模型时按本地规则处理。"
+    "default": true,
+    "hint": "建议开启，尤其适合群聊。命中正则后再让模型确认用户是否在请助手发语音。需启用语音请求的模型判断。发送本轮触发消息（最多 300 字，不附引用链或历史）。群聊还提供配置的昵称、别名及 @ 和回复的对象类别。否定结果不强制语音，明确拒绝始终只发文字。超时或无模型时按本地规则处理。"
   },
   "on_demand_decision_threshold": {
     "description": "【按需语音】判断模型阈值",
@@ -343,7 +357,8 @@
       "speak",
       "say",
       "read",
-      "sing"
+      "sing",
+      "声"
     ],
     "hint": "正则未命中时，最多 80 字且含任一线索的消息可交给模型判断。正则复核不受此列表限制。"
   },
@@ -366,13 +381,13 @@
         "whisper|小声,悄悄,耳语,偷偷",
         "disgusted|恶心,想吐,反胃,作呕,呕吐,恶寒,嫌恶"
     ],
-    "hint": "每行格式「情绪|关键词,关键词」。情绪可选 happy/sad/angry/fearful/disgusted/surprised/calm/whisper；按从上到下的顺序优先匹配。"
+    "hint": "每行格式「情绪|关键词,关键词」。情绪可选 happy/sad/angry/fearful/disgusted/surprised/calm/fluent/whisper，按从上到下的顺序优先匹配。speech-2.8 会把 fluent 和 whisper 转为 calm。"
   },
   "minimax_emotion_judge": {
     "description": "【MiniMax 专属】用判断模型识别情绪",
     "type": "bool",
-    "default": false,
-    "hint": "需开启情绪合成。仅在准备合成 MiniMax 语音且尚未选定情绪时，用翻译前的助手台词判断语气。模型可选 auto，失败或超过 3 秒时沿用提供商设置。"
+    "default": true,
+    "hint": "使用 MiniMax 且已配置判断模型时建议开启。需先开启情绪合成。准备合成时，模型根据翻译前的助手台词选择情绪，也可以交给 MiniMax 自动演绎。判断失败或超过 3 秒时沿用提供商设置。"
   },
   "minimax_emotion_judge_provider": {
     "description": "【MiniMax 专属】指定情绪判断模型（可选）",
@@ -390,7 +405,7 @@
     "description": "【MiniMax 专属】判断模型优先",
     "type": "bool",
     "default": true,
-    "hint": "启用情绪判断模型后跳过关键词和括号动作的情绪推断，保留 [sad] 等方括号控制标签。关闭时兼容关键词优先。"
+    "hint": "建议开启。开启后由判断模型选择情绪，跳过关键词和（哼）等动作。关闭后先看动作和关键词，未匹配时再由模型判断。两种模式都优先采用 [sad] 等明确指定的情绪标签。"
   },
   "minimax_emotion_auto": {
     "description": "【MiniMax 专属】交给 Auto 的情绪",
@@ -418,22 +433,22 @@
     ],
     "hint": "只有出现这些词，关键词匹配才允许把情绪设为 disgusted。像“烦/讨厌/哼”这类傲娇或普通生气不会触发厌恶。"
   },
-  "strip_tags_in_text": {
-    "description": "【标签清理】发纯文字时移除语音标签",
-    "type": "bool",
-    "default": true,
-    "hint": "转语音时保留 (laughs)、(sighs)、<#0.5#> 等标签让 MiniMax 发声；没转语音、超字数或在跳过平台时，自动从文字里去掉这些标签，代码块不受影响。"
-  },
   "emotion_prompt_enable": {
-    "description": "【朗读标签】给聊天模型追加语气标签说明",
+    "description": "【MiniMax 专属】自动添加语气标签",
     "type": "bool",
     "default": false,
-    "hint": "在未跳过的平台向聊天模型提示可使用 (laughs)、(sighs)、<#0.5#> 等标签。此开关独立于情绪判断，所用 TTS 不支持标签时建议关闭。"
+    "hint": "仅 MiniMax Speech 2.8 HD / Turbo。插件自动提示聊天模型偶尔加入轻笑、叹气或停顿，纯文字和字幕会自动隐藏标签。与情绪判断独立，流式回复不追加提示。"
+  },
+  "strip_tags_in_text": {
+    "description": "兼容旧版文字清理设置",
+    "type": "bool",
+    "default": true,
+    "invisible": true
   },
   "emotion_prompt": {
-    "description": "【朗读标签】语气标签提示词内容",
+    "description": "兼容旧版自定义语气提示词",
     "type": "text",
-    "default": "【语气标签（可选）】\n你可以在回复里偶尔使用语音表现标签，让读出来的语气更自然：\n- 声音标签：(laughs) 笑、(chuckle) 轻笑、(sighs) 叹气、(gasps) 惊讶吸气、(breath) 换气、(coughs) 轻咳、(clears throat) 清嗓子、(humming) 轻哼、(yawns) 打哈欠\n- 停顿标签：<#0.5#>（表示停顿约 0.5 秒）\n规则：\n1. 一条回复最多 0~1 个，只在情绪真的到位时使用，不要每句都加，也不要连续堆叠。\n2. 标签是给语音朗读用的，不要解释它，也不要把标签当成正文重复一遍。\n3. 普通生气、傲娇、吐槽用自然语气即可，不要刻意写成厌恶、反胃或嫌恶。\n4. 代码、链接、专有名词和数字周围不要加标签。",
-    "hint": "开启上面的开关后生效。如果人设里已经手写过同样的说明，可以关掉开关，避免重复。"
+    "default": "",
+    "invisible": true
   }
 }

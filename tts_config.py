@@ -1,8 +1,35 @@
 """读取一次处理使用的配置快照。每个插件实例独立缓存编译后的正则。"""
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Callable
+
+VOICE_TAG_MODELS = ("speech-2.8-hd", "speech-2.8-turbo")
+ANCHOR_LANGUAGES = {"日语": "Japanese", "英语": "English", "德语": "German", "韩语": "Korean"}
+
+
+def anchor_target(row: str) -> tuple[str, str] | None:
+    """纯数字只代表群号，私聊必须明确指定，避免群号和用户 ID 串用。"""
+    row = row.strip()
+    if re.fullmatch(r"[0-9]+", row):
+        kind, ident = "群聊", row
+    else:
+        match = re.fullmatch(r"(群聊|私聊)\s*[:：]\s*(\S+)", row)
+        if not match:
+            return None
+        kind, ident = match.groups()
+    if ident in {"0", "None", "*"} or not ident.isprintable():
+        return None
+    return kind, ident
+
+
+def _anchor_whitelist(value) -> tuple[str, ...]:
+    # 只有缺省或空列表允许全部会话，错误配置不能意外扩大翻译范围。
+    if not isinstance(value, (list, tuple)):
+        return ("",)
+    return tuple(row.strip() if isinstance(row, str) else "" for row in value)
+
 
 _DEFAULT_KEYWORDS = (
     "语音", "声音", "说话", "嗓子", "嗓音", "音色", "录音", "念给", "念出", "读给", "读出", "tts",
@@ -61,7 +88,7 @@ _DEFAULT_OD_HINT = (
 _DEFAULT_SOFT_CUES = (
     "声音", "语音", "嗓子", "开口", "说话", "出声", "发声", "念", "读", "朗读", "朗诵",
     "唱", "哄", "喊我", "叫我", "听你", "听我", "听听", "嘴", "音频", "录音", "语音条",
-    "voice", "speak", "say", "read", "sing",
+    "voice", "speak", "say", "read", "sing", "声",
 )
 
 # MiniMax voice_setting.emotion 的合法取值。whisper / fluent 只在 speech-2.6 上生效，
@@ -84,8 +111,8 @@ _DEFAULT_EMO_KEYWORDS = (
 
 # 只有出现这些“强反感词”才允许关键词触发 disgusted，避免把傲娇/吐槽演成厌恶
 _DEFAULT_DISGUST_WORDS = ("恶心", "想吐", "反胃", "作呕", "呕吐", "恶寒", "嫌恶")
-# 可选：自动追加到系统提示词后面的“语气标签说明”
-_DEFAULT_EMOTION_PROMPT = (
+# 旧版将整段默认提示词写入配置。只替换旧默认值，保留用户改过的正文。
+_LEGACY_EMOTION_PROMPT = (
     "【语气标签（可选）】\n"
     "你可以在回复里偶尔使用语音表现标签，让读出来的语气更自然：\n"
     "- 声音标签：(laughs) 笑、(chuckle) 轻笑、(sighs) 叹气、(gasps) 惊讶吸气、"
@@ -99,6 +126,15 @@ _DEFAULT_EMOTION_PROMPT = (
 )
 
 
+_DEFAULT_EMOTION_PROMPT = (
+    "【语音表现】日常聊天可偶尔插入一个音效或停顿，不需要时直接说话。"
+    "可选 (chuckle) 轻笑、(laughs) 笑、(sighs) 叹气、(gasps) 吸气、"
+    "(breath) 换气、(coughs) 轻咳、(clear-throat) 清嗓、(humming) 轻哼，"
+    "或在两段话之间加 <#0.5#> 停顿。不要解释标签，不要添加情绪指令。"
+    "原样朗读、代码、链接、数字及专名中不要加标签。"
+)
+
+
 # ---------- 配置读取 ----------
 def _as_bool(value, default: bool) -> bool:
     if isinstance(value, str):
@@ -108,23 +144,14 @@ def _as_bool(value, default: bool) -> bool:
     return default if value is None else bool(value)
 
 
-def _as_int(value, default: int, lo=None, hi=None) -> int:
+def _number(value, default: int | float, lo=None, hi=None):
+    """按默认值类型解析旧配置，非有限值不能作为超时或概率。"""
     try:
-        result = int(value)
-    except (TypeError, ValueError):
-        result = default
-    if lo is not None:
-        result = max(lo, result)
-    if hi is not None:
-        result = min(hi, result)
-    return result
-
-
-def _as_float(value, default: float, lo=None, hi=None) -> float:
-    try:
-        result = float(value)
-    except (TypeError, ValueError):
-        result = default
+        result = type(default)(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if isinstance(result, float) and not math.isfinite(result):
+        return default
     if lo is not None:
         result = max(lo, result)
     if hi is not None:
@@ -141,6 +168,13 @@ def _as_list(value) -> tuple:
     if not isinstance(value, (list, tuple)):
         return ()
     return tuple(str(v) for v in value if str(v))
+
+
+def _group_names(value) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    names = (" ".join(s.split()) for s in value if isinstance(s, str))
+    return tuple(dict.fromkeys(s for s in names if s))
 
 
 def _as_emo_pairs(value, default=()) -> tuple:
@@ -205,6 +239,7 @@ class Settings:
     od_max_chars: int
     od_hint: str
     od_read_quoted: bool
+    od_group_names: tuple
     # 判断模型（省 Token）
     od_use_decision: bool
     od_verify_regex: bool
@@ -226,6 +261,7 @@ class Settings:
     emo_prompt_enable: bool
     emo_prompt: str
     anchor_language: str
+    anchor_whitelist: tuple[str, ...]
     anchor_provider: str
 
 
@@ -242,42 +278,30 @@ def capture_segments(config) -> bool:
 class SettingsReader:
     def __init__(self, warn: Callable[[str], None]):
         self._warn = warn
-        self._pat_raw: tuple = ()
-        self._pat_compiled: tuple = ()
-        self._bad_patterns: set = set()
-        self._od_cache: dict = {}
+        self._regex_cache: dict = {}
 
-    # ---------- 配置 ----------
-    def _compiled_patterns(self, raws: tuple) -> tuple:
-        if raws == self._pat_raw:
-            return self._pat_compiled
-        compiled = []
-        for pattern in raws:
-            try:
-                compiled.append(re.compile(pattern))
-            except re.error as exc:
-                if pattern not in self._bad_patterns:  # 每条无效规则只提醒一次，不刷屏
-                    self._bad_patterns.add(pattern)
-                    self._warn(f"[tts_ondemand] 自定义过滤正则无效 {pattern!r}: {exc}")
-        self._pat_raw, self._pat_compiled = raws, tuple(compiled)
-        return self._pat_compiled
-
-    def _compiled_od(self, patterns, slot: str) -> tuple:
-        """按需语音的触发/排除正则，配置不变就复用编译结果。"""
-        key = tuple(patterns)
-        cached = self._od_cache.get(slot)
-        if cached and cached[0] == key:
+    def _compiled(self, patterns: tuple, slot: str) -> tuple:
+        """每类规则只缓存最新一组。按需触发和排除忽略大小写，自定义过滤保留大小写。"""
+        cached = self._regex_cache.get(slot)
+        if cached and cached[0] == patterns:
             return cached[1]
+        flags = 0 if slot == "filter" else re.IGNORECASE
         compiled = []
-        for pattern in key:
+        for index, pattern in enumerate(patterns, 1):
             try:
-                compiled.append(re.compile(pattern, re.IGNORECASE))
-            except re.error as exc:
-                self._warn(f"[tts_ondemand] 按需语音正则无效 {pattern!r}: {exc}")
-        self._od_cache[slot] = (key, tuple(compiled))
-        return self._od_cache[slot][1]
+                compiled.append(re.compile(pattern, flags))
+            except (re.error, OverflowError, RecursionError, ValueError) as exc:
+                label = {"filter": "自定义过滤", "patterns": "按需触发", "exclude": "按需排除"}[slot]
+                self._warn(f"[tts_ondemand] {label}正则第 {index} 行无效：{exc}")
+        result = tuple(compiled)
+        self._regex_cache[slot] = (patterns, result)
+        return result
 
     def read(self, c) -> Settings:
+        tags_enabled = _as_bool(c.get("emotion_prompt_enable"), False)
+        prompt = _as_str(c.get("emotion_prompt"), _DEFAULT_EMOTION_PROMPT)
+        if prompt.replace("\r\n", "\n") == _LEGACY_EMOTION_PROMPT:
+            prompt = _DEFAULT_EMOTION_PROMPT
         keywords = c.get("recent_keywords")
         recent_mode = _as_str(c.get("recent_mode"), "keywords")
         od_patterns = _as_list(c.get("on_demand_patterns")) or DEFAULT_OD_PATTERNS
@@ -287,9 +311,9 @@ class SettingsReader:
             respect_session_tts=_as_bool(c.get("respect_session_tts"), True),
             skip_platforms=_as_list(c.get("skip_platforms")),
             only_llm=_as_bool(c.get("only_llm_result"), True),
-            max_chars=_as_int(c.get("max_chars"), 80),
-            min_chars=_as_int(c.get("min_chars"), 1),
-            prob=_as_float(c.get("trigger_probability"), 1.0, lo=0.0, hi=1.0),
+            max_chars=_number(c.get("max_chars"), 80),
+            min_chars=_number(c.get("min_chars"), 1),
+            prob=_number(c.get("trigger_probability"), 1.0, lo=0.0, hi=1.0),
             filter_url=_as_bool(c.get("filter_url"), True),
             url_action=_as_str(c.get("url_action"), "append_links"),
             skip_if_code=_as_bool(c.get("skip_if_code"), True),
@@ -297,32 +321,33 @@ class SettingsReader:
             strip_at_text=_as_bool(c.get("strip_at_text"), True),
             strip_emoji=_as_bool(c.get("strip_emoji"), True),
             cleanup_markdown=_as_bool(c.get("cleanup_markdown"), True),
-            patterns=self._compiled_patterns(_as_list(c.get("custom_filter_patterns"))),
-            tts_timeout=_as_float(c.get("tts_timeout"), 30.0, lo=0.0),
+            patterns=self._compiled(_as_list(c.get("custom_filter_patterns")), "filter"),
+            tts_timeout=_number(c.get("tts_timeout"), 30.0, lo=0.0),
             keep_text=_as_bool(c.get("keep_text"), False),
             dedupe=_as_str(c.get("dedupe_same_event"), "drop"),
             agent_speech_mode=agent_mode(c),
             memory=_as_bool(c.get("voice_memory"), True),
             memory_persist=_as_bool(c.get("memory_persist"), True),
-            memory_size=_as_int(c.get("memory_size"), 30, lo=1, hi=200),
-            memory_keep_hours=_as_int(c.get("memory_keep_hours"), 168, lo=1, hi=24 * 365),
+            memory_size=_number(c.get("memory_size"), 30, lo=1, hi=200),
+            memory_keep_hours=_number(c.get("memory_keep_hours"), 168, lo=1, hi=24 * 365),
             inject_quote=_as_bool(c.get("inject_quote"), True),
-            match_tolerance=_as_float(c.get("match_tolerance"), 30.0, lo=3.0, hi=600.0),
+            match_tolerance=_number(c.get("match_tolerance"), 30.0, lo=3.0, hi=600.0),
             recent_mode=recent_mode if recent_mode in ("keywords", "always", "off") else "keywords",
-            recent_count=_as_int(c.get("recent_count"), 3, lo=1, hi=10),
-            recent_minutes=_as_int(c.get("recent_minutes"), 30, lo=1, hi=1440),
+            recent_count=_number(c.get("recent_count"), 3, lo=1, hi=10),
+            recent_minutes=_number(c.get("recent_minutes"), 30, lo=1, hi=1440),
             recent_keywords=_as_list(keywords) if keywords is not None else _DEFAULT_KEYWORDS,
             quote_note=_as_str(c.get("quote_note_template"), _DEFAULT_QUOTE_NOTE),
             recent_note=_as_str(c.get("recent_note_template"), _DEFAULT_RECENT_NOTE),
             od_enable=_as_bool(c.get("on_demand"), True),
-            od_patterns=self._compiled_od(od_patterns, "patterns"),
-            od_exclude=self._compiled_od(od_exclude, "exclude"),
-            od_max_chars=_as_int(c.get("on_demand_max_chars"), 200, lo=0),
+            od_patterns=self._compiled(od_patterns, "patterns"),
+            od_exclude=self._compiled(od_exclude, "exclude"),
+            od_max_chars=_number(c.get("on_demand_max_chars"), 200, lo=0),
             od_hint=_as_str(c.get("on_demand_hint"), _DEFAULT_OD_HINT),
             od_read_quoted=_as_bool(c.get("on_demand_read_quoted"), True),
+            od_group_names=_group_names(c.get("on_demand_group_names")),
             od_use_decision=_as_bool(c.get("on_demand_use_decision"), True),
-            od_verify_regex=_as_bool(c.get("on_demand_verify_regex"), False),
-            od_decision_threshold=_as_float(
+            od_verify_regex=_as_bool(c.get("on_demand_verify_regex"), True),
+            od_decision_threshold=_number(
                 c.get("on_demand_decision_threshold"), 0.6, lo=0.05, hi=0.95
             ),
             od_decision_provider=_as_str(c.get("on_demand_decision_provider"), ""),
@@ -333,16 +358,17 @@ class SettingsReader:
             ),
             emo_enable=_as_bool(c.get("minimax_emotion"), True),
             emo_keywords=_as_emo_pairs(c.get("minimax_emotion_keywords"), _DEFAULT_EMO_KEYWORDS),
-            emo_judge=_as_bool(c.get("minimax_emotion_judge"), False),
+            emo_judge=_as_bool(c.get("minimax_emotion_judge"), True),
             emo_judge_provider=_as_str(c.get("minimax_emotion_judge_provider"), ""),
-            disgust_min=_as_float(c.get("disgusted_min_probability"), 0.8, lo=0.5, hi=0.99),
+            disgust_min=_number(c.get("disgusted_min_probability"), 0.8, lo=0.5, hi=0.99),
             disgust_words=_as_list(c.get("disgusted_keywords")) or _DEFAULT_DISGUST_WORDS,
-            strip_tags=_as_bool(c.get("strip_tags_in_text"), True),
-            emo_prompt_enable=_as_bool(c.get("emotion_prompt_enable"), False),
-            emo_prompt=_as_str(c.get("emotion_prompt"), _DEFAULT_EMOTION_PROMPT),
+            strip_tags=tags_enabled or _as_bool(c.get("strip_tags_in_text"), True),
+            emo_prompt_enable=tags_enabled,
+            emo_prompt=prompt,
             anchor_language=_as_str(c.get("anchor_language"), "关闭"),
+            anchor_whitelist=_anchor_whitelist(c.get("anchor_whitelist", ())),
             anchor_provider=_as_str(c.get("anchor_provider"), ""),
-            anchor_timeout=_as_float(c.get("anchor_timeout"), 30.0, lo=0.0),
+            anchor_timeout=_number(c.get("anchor_timeout"), 30.0, lo=0.0),
             emo_context=_as_bool(c.get("minimax_emotion_context"), False),
             emo_judge_first=_as_bool(c.get("minimax_emotion_judge_first"), True),
             emo_auto=tuple(v.strip().lower() for v in _as_list(c.get("minimax_emotion_auto"))),

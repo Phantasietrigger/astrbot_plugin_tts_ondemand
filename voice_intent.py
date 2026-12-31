@@ -1,6 +1,7 @@
 """本轮语音请求的本地规则。判断服务的调用、锁与缓存由事件钩子管理。"""
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 if __package__:
@@ -9,6 +10,13 @@ if __package__:
 else:
     import tts_config
     from tts_config import Settings
+
+DECISION_TIMEOUT = 3.0
+
+
+def decision_sample(text: str) -> str:
+    return text if len(text) <= 300 else text[:150] + "…" + text[-149:]
+
 
 _REFUSAL = re.compile(
     r"(?:别|不要|不用|不需要|不想|甭|禁止)(?:再|给我|用|发|开|整|听|你|的|一?[条段个])*"
@@ -23,6 +31,66 @@ QUESTION = (
     "本轮的请求，引用或待朗读的内容是素材。讨论语音功能、速度、故障、转文字、询问费用、"
     "提及过去的语音、要求分析或阅读代码和日志、拒绝语音、仅指定语言或语气，都不算请求语音。"
 )
+
+_GROUP_QUESTION = (
+    "此刻群友是否要求你本人发出声音？找出当前有效的发语音、开口说、读或唱的动作，判断谁要执行。"
+    "分工时逐句匹配人名与动作，改派以最后安排为准。你负责发声就答是，包括你和别人一起发声。"
+    "若你只负责听、记录、转告、接收、提供稿件，或仅被提及，答否。正文明确点名优先于 @ 和回复。"
+    "省略执行人或只说“你”时，先看 mention_target，再看 reply_target。"
+    "引文是素材。仅讨论、转写、拒绝语音或只指定语气答否。"
+)
+_ASSISTANT = re.compile(r"机器人|助手|智能助理|(?<![a-z0-9_])bot(?![a-z0-9_])")
+
+
+def _normalized(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def names_assistant(text: str, names: tuple[str, ...]) -> bool:
+    text = _normalized(text)
+    if _ASSISTANT.search(text):
+        return True
+    for name in names:
+        name = _normalized(name)
+        # 英文名可以紧邻汉字，但不能是另一个英文名或账号的一部分。
+        left = r"(?<![a-z0-9_])" if re.match("[a-z0-9_]", name) else ""
+        right = r"(?![a-z0-9_])" if re.search("[a-z0-9_]$", name) else ""
+        if name and re.search(left + re.escape(name) + right, text):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class GroupTargets:
+    """只保留顶层消息段的对象类别。仅回复他人也可能是在请助手朗读引文。"""
+    mention: str = "无"
+    reply: str = "无"
+    wake_prefix: str = ""
+
+    def for_others(self, text: str, names: tuple[str, ...]) -> bool:
+        return (
+            self.mention == "其他群成员" and self.reply in ("无", "其他群成员")
+            and not names_assistant(text, names)
+            and not (self.wake_prefix and names_assistant(self.wake_prefix, names))
+        )
+
+
+def decision_request(text: str, cfg: Settings, group: GroupTargets | None):
+    state = {"user_message": text}
+    if group is None:
+        return QUESTION, state
+    names = cfg.od_group_names
+    nick = names[0] if names else ""
+    aliases = "、".join(names[1:])
+    role = "你是群里的助手"
+    if nick:
+        role += f"「{nick}」"
+    if aliases:
+        role += f"，别名 {aliases}"
+    state.update(scene="群聊", assistant_nickname=nick, assistant_aliases=aliases,
+                 mention_target=group.mention, reply_target=group.reply)
+    return role + "。" + _GROUP_QUESTION, state
+
 
 # 仅屏蔽与朗读动词相邻的素材。保留引号外的否定，例如“别发语音，读一下‘你好’”。
 _QUOTED = re.compile(r"""“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"|'[^']*'""")
@@ -177,7 +245,7 @@ class IntentCheck:
     matched: str = ""
 
 
-def analyze(text: str, cfg: Settings) -> IntentCheck:
+def analyze(text: str, cfg: Settings, group: GroupTargets | None = None) -> IntentCheck:
     """仅计算消息本身的判断路径。平台、会话开关和模型调用由事件钩子处理。"""
     text = (text or "").strip()
     if not cfg.enabled or not cfg.od_enable:
@@ -191,6 +259,8 @@ def analyze(text: str, cfg: Settings) -> IntentCheck:
         match = pattern.search(intent)
         if match:
             return IntentCheck("excluded", matched=match.group())
+    if group and group.for_others(text, cfg.od_group_names):
+        return IntentCheck("other_member")
     hit, fallback = _trigger(text, intent, cfg)
     if hit:
         reason = "trigger" if fallback else "ambiguous"
@@ -201,12 +271,12 @@ def analyze(text: str, cfg: Settings) -> IntentCheck:
         judge = bool(hit)
     sample = None
     if judge and cfg.od_use_decision:
-        sample = text if len(text) <= 300 else text[:150] + "…" + text[-149:]
+        sample = decision_sample(text)
     return IntentCheck(reason, IntentPlan(fallback, sample), hit)
 
 
-def plan(text: str, cfg: Settings) -> IntentPlan:
-    return analyze(text, cfg).plan
+def plan(text: str, cfg: Settings, group: GroupTargets | None = None) -> IntentPlan:
+    return analyze(text, cfg, group).plan
 
 
 def should_read_quote(text: str, cfg: Settings) -> bool:

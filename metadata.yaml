@@ -1,8 +1,8 @@
 name: astrbot_plugin_tts_ondemand
 display_name: TTS 按需语音
-short_desc: 按需生成语音，推荐 MiniMax TTS，支持日英翻译和语音记忆
-desc: 用户点名时发语音，普通回复按长度和概率触发。各种 TTS 均可使用语音请求识别、日英翻译、标签清理和语音记忆。仅 MiniMax TTS API 支持插件逐条判断朗读情绪。
-version: 2.7.3
+short_desc: 按需生成语音，推荐 MiniMax TTS，支持日英德韩翻译和语音记忆
+desc: 用户点名时发语音，普通回复按长度和概率触发。各种 TTS 均可使用语音请求识别、多语言翻译、标签清理和语音记忆。仅 MiniMax TTS API 支持插件逐条判断朗读情绪。
+version: 2.8.0
 author: Phantasietrigger
 repo: https://github.com/Phantasietrigger/astrbot_plugin_tts_ondemand
 tags:
@@ -13,4 +13,4 @@ views:
   - name: settings
     target: plugin_page
     title: 语音配置（实验）
-    description: 查看通用设置和 MiniMax 专属情绪判断，本地模拟语音触发规则。只读，不调用模型。
+    description: 编辑设置、试用草稿并核对修改。本地触发测试不调用模型，预览台词与合成试听可能消耗额度。

@@ -67,7 +67,7 @@ _CONTEXT_CRITERIA = {
 
 # MiniMax 2.8 正文里的音效标签 / 停顿标签：转语音时保留，发文字时清掉
 _MM_SOUND_TAG = re.compile(
-    r"\((?:laughs?|chuckles?|sighs?|gasps?|breaths?|coughs?|clears?\s*throat|humming|"
+    r"\((?:laughs?|chuckles?|sighs?|gasps?|breaths?|coughs?|clear-throat|clears?\s*throat|humming|"
     r"yawns?|sneezes?|groans?|sniffs?|pants?|inhales?|exhales?|snorts?|burps?|"
     r"lip-smacking|hissing|emm|whistles?|crying|applause)\)",
     re.IGNORECASE,
@@ -97,6 +97,11 @@ def detect(text: str, cfg: Settings) -> tuple:
     优先级：文本里写明的「（笑）」这类标记 > 关键词。都不命中时返回空情绪，
     交给判断模型或提供商决定。开启模型优先时只解析显式标记。
     """
+    return detect_source(text, cfg)[:2]
+
+
+def detect_source(text: str, cfg: Settings) -> tuple:
+    """保留标记、关键词的来源和映射到 auto 之前的情绪。"""
     text = text or ""
     found = ""
 
@@ -114,7 +119,9 @@ def detect(text: str, cfg: Settings) -> tuple:
         return ""
 
     cleaned = _EMO_MARK.sub(_repl, text)
-    if not found and cfg.emo_keywords and not (cfg.emo_judge and cfg.emo_judge_first):
+    if found:
+        return found, cleaned, "marker", found
+    if cfg.emo_keywords and not (cfg.emo_judge and cfg.emo_judge_first):
         for emotion, words in cfg.emo_keywords:
             if not any(w in cleaned for w in words):
                 continue
@@ -122,8 +129,8 @@ def detect(text: str, cfg: Settings) -> tuple:
             if emotion == "disgusted" and not any(w in cleaned for w in cfg.disgust_words):
                 continue
             found = "auto" if emotion in cfg.emo_auto else emotion
-            break
-    return found, cleaned
+            return found, cleaned, "keyword", emotion
+    return "", cleaned, "provider", ""
 
 
 def strip_voice_tags(text: str) -> str:
@@ -175,6 +182,7 @@ class EmotionChoice:
     choice: str
     selected: str
     low_probability: float | None = None
+    invalid_probability: bool = False
 
 
 def resolve(choice: str, probability: float | None, cfg: Settings) -> EmotionChoice:
@@ -183,7 +191,12 @@ def resolve(choice: str, probability: float | None, cfg: Settings) -> EmotionCho
     if choice not in CRITERIA:
         raise ValueError("invalid emotion choice")
     if choice == "disgusted":
-        prob = float(probability or 0.0)
+        try:
+            prob = float(probability)
+        except (TypeError, ValueError, OverflowError):
+            prob = None
+        if isinstance(probability, bool) or prob is None or not 0 <= prob <= 1:
+            return EmotionChoice(choice, "auto", invalid_probability=True)
         if prob < cfg.disgust_min:
-            return EmotionChoice("auto", "auto", prob)
+            return EmotionChoice(choice, "auto", prob)
     return EmotionChoice(choice, "auto" if choice in cfg.emo_auto else choice)

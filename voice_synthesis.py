@@ -10,8 +10,10 @@ import aiohttp
 
 if __package__:
     from . import emotion_rules
+    from .tts_config import ANCHOR_LANGUAGES, VOICE_TAG_MODELS
 else:
     import emotion_rules
+    from tts_config import ANCHOR_LANGUAGES, VOICE_TAG_MODELS
 
 
 def provider_type(provider) -> str:
@@ -23,6 +25,11 @@ def provider_type(provider) -> str:
         return type(provider).__name__
 
 
+def supports_voice_tags(provider) -> bool:
+    return (provider_type(provider) == "minimax_tts_api"
+            and getattr(provider, "model_name", "") in VOICE_TAG_MODELS)
+
+
 class Synthesizer:
     def __init__(self, logger):
         self._logger = logger
@@ -32,7 +39,7 @@ class Synthesizer:
         if ptype == "minimax_tts_api" and (language != "关闭" or emotion == "auto"):
             provider = copy(provider)
             if language != "关闭":
-                provider.lang_boost = {"日语": "Japanese", "英语": "English"}[language]
+                provider.lang_boost = ANCHOR_LANGUAGES[language]
             if emotion == "auto":
                 # MiniMax 的自动模式要求省略该字段，不能传字符串 "auto"。
                 provider.voice_setting = dict(getattr(provider, "voice_setting", None) or {})
@@ -49,26 +56,28 @@ class Synthesizer:
 
         return await provider.get_audio(text) or None
 
-    async def minimax_direct(
-        self, provider, text: str, emotion: str, timeout: float
-    ) -> "str | None":
-        """直连 MiniMax T2A，带上 emotion 参数。
-
-        AstrBot 自带的 MiniMax Provider 把 emotion 写死在配置里（auto 时直接不传），
-        没法按每条回复变化，所以这里复用它的密钥/音色，只把 emotion 换成本条的情绪。
-        """
+    async def minimax_audio(
+        self, provider, text: str, emotion: str, timeout: float, language="关闭", *, trace=None
+    ) -> bytes | None:
+        """只返回音频。空情绪沿用提供商，auto 明确移除固定情绪。"""
         api_key = str(getattr(provider, "chosen_api_key", "") or "").strip()
         api_base = str(getattr(provider, "api_base", "") or "").strip()
         group_id = str(getattr(provider, "group_id", "") or "").strip()
         model = str(getattr(provider, "model_name", "") or "").strip()
         voice = dict(getattr(provider, "voice_setting", {}) or {})
         audio = dict(getattr(provider, "audio_setting", {}) or {})
-        emotion = emotion_rules.for_model(emotion, model)
-        if not (api_key and api_base and emotion):
+        if not (api_key and api_base):
+            if trace is not None:
+                trace["tts_error"] = "请检查 MiniMax 密钥和接口地址。"
             return None
 
-        voice.pop("emotion", None)
-        voice["emotion"] = emotion
+        if emotion == "auto":
+            voice.pop("emotion", None)
+        elif emotion:
+            selected = emotion_rules.for_model(emotion, model)
+            if not selected:
+                return None
+            voice["emotion"] = selected
         body = {
             "model": model,
             "text": text,
@@ -76,7 +85,7 @@ class Synthesizer:
             "voice_setting": voice,
             "audio_setting": audio,
         }
-        lang = str(getattr(provider, "lang_boost", "") or "")
+        lang = ANCHOR_LANGUAGES.get(language, getattr(provider, "lang_boost", ""))
         if lang:
             body["language_boost"] = lang
         if getattr(provider, "is_timber_weight", False):
@@ -99,6 +108,8 @@ class Synthesizer:
                 async with session.post(url, headers=headers, json=body) as resp:
                     raw = await resp.text()
                     if resp.status != 200:
+                        if trace is not None:
+                            trace["tts_error"] = f"MiniMax 返回 HTTP {resp.status}，请检查服务配置。"
                         self._logger.warning(
                             f"[tts_ondemand] MiniMax 情绪合成 HTTP {resp.status}"
                         )
@@ -106,21 +117,36 @@ class Synthesizer:
                     data = json.loads(raw)
             status = (data.get("base_resp") or {}).get("status_code", 0)
             if status not in (0, "0", None):
-                self._logger.warning(
-                    f"[tts_ondemand] MiniMax 情绪合成失败，状态码 {status}"
-                )
+                code = str(status)
+                suffix = f"（状态码 {code}）" if code.isascii() and code.isdigit() and len(code) <= 8 else ""
+                if trace is not None:
+                    trace["tts_error"] = f"MiniMax 拒绝合成{suffix}，请检查额度、音色和模型。"
+                self._logger.warning(f"[tts_ondemand] MiniMax 情绪合成失败{suffix}")
                 return None
             hex_audio = ((data.get("data") or {}).get("audio")) or ""
             if not hex_audio:
                 self._logger.warning("[tts_ondemand] MiniMax 返回中没有音频数据")
                 return None
-            audio_bytes = bytes.fromhex(hex_audio)
+            return bytes.fromhex(hex_audio)
         except asyncio.TimeoutError:
             raise
         except Exception as exc:  # noqa: BLE001
+            if trace is not None:
+                trace["tts_error"] = "MiniMax 连接或音频解析失败，请检查服务状态。"
             self._logger.warning(f"[tts_ondemand] MiniMax 情绪合成出错: {type(exc).__name__}")
             return None
 
+    async def minimax_direct(
+        self, provider, text: str, emotion: str, timeout: float
+    ) -> "str | None":
+        """实际发消息时才把 MiniMax 音频写入适配器可读取的临时文件。"""
+        emotion = emotion_rules.for_model(emotion, getattr(provider, "model_name", ""))
+        if not emotion:
+            return None
+        audio_bytes = await self.minimax_audio(provider, text, emotion, timeout)
+        if not audio_bytes:
+            return None
+        audio = getattr(provider, "audio_setting", None) or {}
         fmt = str(audio.get("format") or "mp3").lower()
         if fmt not in ("mp3", "wav", "flac", "pcm"):
             fmt = "mp3"

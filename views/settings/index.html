@@ -5,81 +5,227 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>按需语音配置</title>
-  <style>
-    :root { color-scheme: light dark; font: 15px/1.55 system-ui, sans-serif }
-    body { margin: 1rem auto; max-width: 72rem; padding: 0 1rem; overflow-wrap: anywhere }
-    h1 { font-size: 1.3rem; margin: 0 }
-    h2 { font-size: 1.15rem; margin: 1rem 0 .3rem }
-    p { margin: .4rem 0 }
-    #overview { margin: .8rem 0 }
-    #overview p:not([hidden]) { display: grid; grid-template-columns: 13rem 1fr; align-items: center; gap: .5rem }
-    .tools { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem; margin: .8rem 0 }
-    button, select, input, textarea { font: inherit; padding: .25rem .45rem; max-width: 100%; box-sizing: border-box }
-    #tester { border-block: 1px solid #8886; padding: .65rem 0 }
-    #tester summary { font-weight: bold }
-    #trial { display: block; width: 100%; resize: vertical; margin-top: .3rem }
-    #result dt { font-weight: 600 }
-    #result dd { margin: 0 0 .4rem }
-    article { padding: .75rem 0; border-top: 1px solid #8886 }
-    .row { display: grid; grid-template-columns: 44% 1fr; gap: .25rem 1rem }
-    code { display: block; font-size: .88rem; opacity: .8 }
-    details { margin-top: .25rem }
-    summary, button { cursor: pointer }
-    ul { margin: .25rem 0; padding-left: 1.5rem }
-    .value { white-space: pre-wrap }
-    .note { font-size: .92rem; opacity: .85 }
-    @media (max-width: 620px) {
-      .row, #overview p:not([hidden]) { grid-template-columns: 1fr; gap: .2rem }
-      #overview button { justify-self: start }
-    }
-  </style>
+  <link rel="stylesheet" href="./settings.css">
   <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <script src="./studio.js" defer></script>
+  <script src="./templates.js" defer></script>
+  <script src="./editor.js" defer></script>
   <script src="./settings.js" defer></script>
 </head>
 <body>
-  <h1>按需语音配置 · 实验版</h1>
-  <p><strong>推荐 MiniMax TTS API</strong>（minimax_tts_api）。请在 AstrBot 为会话选好 TTS。</p>
-  <p>无论选哪种 TTS，插件都能识别语音请求、翻译台词。<strong>情绪判断仅适用于 MiniMax。</strong></p>
-  <p class="note">本页只读，展示插件设置，不检测各会话的 TTS。请在 AstrBot 插件设置中修改并保存，再回来刷新。</p>
-  <nav id="overview" aria-label="按当前配置查看判断流程"></nav>
-  <details id="tester" hidden>
-    <summary>本地触发测试器</summary>
-    <p class="note" id="trialNote">只把输入的消息发到当前 AstrBot 实例，按已保存的规则模拟。不调用判断模型或 TTS，不写入聊天和记忆。</p>
-    <div class="tools">
-      <label>试用示例
-        <select id="example">
-          <option value="">选择一句话</option>
-          <option>给我发条语音吧</option>
-          <option>我给你发条语音</option>
-          <option>再说一遍刚才的结论</option>
-          <option>今天只回文字</option>
-          <option>把“别发语音”读出来</option>
-          <option>读一下刚才那句</option>
-          <option>我想听听你的意见</option>
-          <option>I already did it</option>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="wave" viewBox="0 0 24 24"><path d="M2 10v4m4-9v14m4-17v20m4-15v10m4-12v14m4-9v4"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="listen" viewBox="0 0 24 24"><path d="M3 15v-3a9 9 0 0 1 18 0v3M3 14a2 2 0 0 1 2-2h2v9H5a2 2 0 0 1-2-2zm18 0a2 2 0 0 0-2-2h-2v9h2a2 2 0 0 0 2-2z"/></symbol>
+    <symbol id="reload" viewBox="0 0 24 24"><path d="M20 9a8.5 8.5 0 1 0 0 6M20 3v6h-6"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M3 15v5h18v-5M12 3v12m-5-5 5 5 5-5"/></symbol>
+    <symbol id="flask" viewBox="0 0 24 24"><path d="M9 3h6M10 3v6L3 19q-1 2 2 2h14q3 0 2-2L14 9V3M7 14h10"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l14-8z"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap top">
+      <h1><svg><use href="#wave"/></svg>按需语音</h1>
+      <button id="findSettings" aria-expanded="false" aria-controls="query refresh changed" aria-label="搜索与筛选" title="搜索与筛选"><svg><use href="#search"/></svg></button>
+      <label class="search"><svg><use href="#search"/></svg><input id="query" type="search" aria-label="搜索配置" placeholder="搜索名称、键名或说明"></label>
+      <button id="refresh" aria-label="刷新" title="刷新"><svg><use href="#reload"/></svg></button>
+      <button id="openStudio" aria-label="语音试听" hidden><svg><use href="#listen"/></svg><span><span class="full">语音</span>试听</span></button>
+      <button id="saveSettings" aria-haspopup="dialog" title="核对修改后确认保存" hidden disabled>保存</button>
+    </div>
+    <nav id="tabs" class="wrap" aria-label="设置分组"></nav>
+  </header>
+  <div class="wrap">
+    <div class="filters">
+      <div class="section-picker">
+        <select id="group" aria-label="查看分组">
+          <option value="">全部设置</option>
+          <option value="common">仅看通用设置</option>
         </select>
-      </label>
+        <span id="sectionTitle" aria-hidden="true"></span>
+      </div>
+      <label class="nondefault"><input type="checkbox" id="changed">仅看非默认项</label>
+      <div class="filter-actions">
+        <button id="healthToggle" aria-expanded="false" aria-controls="savedHealth" hidden></button>
+        <button id="jump"><svg><use href="#flask"/></svg>触发测试</button>
+      </div>
+      <button id="clearFilters" hidden aria-label="清除搜索与筛选"></button>
+      <span id="status" role="status"></span>
     </div>
-    <label>模拟用户消息
-      <textarea id="trial" rows="2" maxlength="2000" autocomplete="off" placeholder="输入一句私聊或群聊消息，最多 2000 字"></textarea>
-    </label>
-    <div class="tools">
-      <button id="test" type="button" disabled>本地测试</button>
-      <button id="clear" type="button">清空</button>
+    <dialog id="review" aria-labelledby="reviewTitle"></dialog>
+    <div id="savedHealth" hidden></div>
+    <p id="pluginOff" class="note" role="status" hidden>插件总开关已关闭。可继续配置，开启后才会处理聊天消息。</p>
+    <div class="workspace">
+      <main id="settings"></main>
+      <aside>
+        <details id="tester" open hidden>
+          <summary><svg><use href="#flask"/></svg>触发测试器 <span id="trialBadge" class="badge">不调用模型</span></summary>
+          <div id="trialModes" role="group" aria-label="测试方式" hidden>
+            <button value="local" aria-pressed="true">本地测试</button>
+            <button value="model" aria-pressed="false">模型测试</button>
+            <button value="full" aria-pressed="false">完整模拟</button>
+          </div>
+          <p class="note" id="trialNote">使用已保存的设置，不发送聊天消息。</p>
+          <div class="tools example">
+            <label for="trial">用户消息</label>
+            <select aria-label="试用示例" id="example">
+              <option value="">选择示例</option>
+              <option>读一下这条</option>
+              <option>给我发条语音吧</option>
+              <option>我给你发条语音</option>
+              <option>再说一遍刚才的结论</option>
+              <option>今天只回文字</option>
+              <option>把“别发语音”读出来</option>
+              <option>读一下刚才那句</option>
+              <option>我想听听你的意见</option>
+              <option>I already did it</option>
+            </select>
+            <textarea id="trial" rows="2" maxlength="2000" autocomplete="off" placeholder="输入用户消息，例如「读一下这条」"></textarea>
+          </div>
+          <div class="targets">
+            <label>群聊 @ 对象
+              <select id="mention">
+                <option>无</option><option>助手</option><option>其他群成员</option>
+                <option>助手及其他群成员</option><option>全体成员</option><option>未知</option>
+              </select>
+            </label>
+            <label>群聊回复对象
+              <select id="reply">
+                <option>无</option><option>助手</option><option>其他群成员</option><option>未知</option>
+              </select>
+            </label>
+          </div>
+          <label id="trialGroupLabel"><input id="trialGroup" type="checkbox"> 无 @ 和回复时也按群聊判断</label>
+          <div id="trialFull" hidden>
+            <label>机器人回复
+              <textarea id="trialAnswer" rows="2" maxlength="300" autocomplete="off" placeholder="例如「好呀，最后一块蛋糕归你啦！」"></textarea>
+            </label>
+            <label>模拟使用的 TTS<select id="trialTts"></select></label>
+          </div>
+          <p id="trialCost" hidden></p>
+          <div class="tools">
+            <button id="test" disabled><svg><use href="#play"/></svg><span id="trialAction">本地测试</span></button>
+            <button id="clear">清空</button>
+          </div>
+          <div id="result" role="status"></div>
+          <details class="tips"><summary>测试范围</summary><p>选择任一群聊对象即按群聊判断。只使用手填内容，不读取聊天记录或引用，不发消息，不写语音记忆。完整模拟假设平台允许、会话 TTS 已开启，使用单条新文本回复，不模拟分段或去重。普通概率在 0 和 100% 之间时按命中演示。翻译模型留空时用全局默认模型。</p></details>
+          <button id="backToSettings">回到设置 ↑</button>
+        </details>
+        <details class="saved" open>
+          <summary>已保存的策略</summary>
+          <nav id="overview" aria-label="按当前配置查看判断流程"></nav>
+        </details>
+        <p class="note support">推荐 MiniMax TTS API。请求判断和翻译适用于所有 TTS，情绪判断和语气标签仅适用于 MiniMax。</p>
+        <p id="editorHint" class="note support"></p>
+      </aside>
     </div>
-    <div id="result" role="status"></div>
-    <p class="note">假设平台允许、会话已开启语音。仅判断是否按需触发，实际发送还受字数、过滤和合成结果影响。</p>
-  </details>
-  <div class="tools">
-    <label>查看 <select id="group">
-      <option value="">全部设置</option>
-      <option value="common">仅看通用设置（其他 TTS）</option>
-    </select></label>
-    <input id="query" type="search" aria-label="搜索配置" placeholder="搜索名称、键名或说明">
-    <label><input type="checkbox" id="changed"> 仅看非默认项</label>
-    <button id="refresh" type="button">刷新</button>
   </div>
-  <p id="status" role="status">正在读取配置…</p>
-  <main id="settings"></main>
+  <footer id="editBar" hidden>
+    <div class="wrap tools">
+      <span id="editStatus" role="status"></span>
+      <button id="testDraft">试用草稿</button>
+      <button id="cancelEdit" aria-haspopup="dialog">放弃修改</button>
+      <button id="reviewEdit" class="primary" aria-haspopup="dialog" title="核对修改后确认保存">保存</button>
+    </div>
+  </footer>
+  <div id="saveNotice" role="status"></div>
+  <dialog id="templateEditor" aria-labelledby="templateTitle">
+    <div class="drawer-title">
+      <h2 id="templateTitle"></h2>
+      <button type="button" id="templateClose">关闭</button>
+    </div>
+    <div class="drawer-body">
+      <p id="templateStatus" role="status"></p>
+      <div id="templateForm" hidden>
+        <p class="note" id="templateHelp"></p>
+        <textarea id="templateText" rows="8" aria-labelledby="templateTitle" aria-describedby="templateHelp templateCheck" autocomplete="off" spellcheck="false"></textarea>
+        <div class="tools">
+          <button type="button" id="templateInsert"></button>
+          <button type="button" id="templateDefault">用默认值</button>
+          <button type="button" id="templateRestore">还原已保存</button>
+        </div>
+        <p id="templateCheck" role="status"></p>
+        <details id="templateExample">
+          <summary>预览追加内容</summary>
+          <p class="note">仅展示这一项。使用虚构示例，不读取聊天记录或调用模型。</p>
+          <div id="templatePreview" class="value"></div>
+        </details>
+      </div>
+      <div id="templateDiscard" hidden>
+        <p>放弃窗口内的修改？原有草稿会保留。</p>
+        <div class="tools">
+          <button type="button" id="templateKeep">继续编辑</button>
+          <button type="button" id="templateLeave">放弃修改</button>
+        </div>
+      </div>
+    </div>
+    <div class="tools" id="templateFooter" hidden>
+      <span class="note">核对并确认保存后生效</span>
+      <button type="button" id="templateApply" class="primary">加入草稿</button>
+    </div>
+  </dialog>
+  <dialog id="studio" aria-labelledby="studioTitle">
+    <div class="drawer-title">
+      <h2 id="studioTitle"><svg><use href="#wave"/></svg> 语音试听</h2>
+      <button id="closeStudio" type="button">关闭并清空</button>
+    </div>
+    <div class="drawer-body">
+      <p class="note" id="studioSource"></p>
+      <div class="tools">
+        <label>试听提供商 <select id="studioTts"></select></label>
+        <label id="studioModeLabel" hidden>本次情绪<select id="studioMode"></select></label>
+      </div>
+      <details id="studioTranslation" class="studio-options" name="studio-options">
+        <summary>试听翻译 · <span id="studioTranslationPlan"></span></summary>
+        <div class="tools">
+          <label>翻译语言<select id="studioLanguage"></select></label>
+          <label id="studioTranslatorLabel"><span id="studioModelTitle">翻译模型</span><select id="studioTranslator"></select></label>
+          <label id="studioCompareLabel" hidden>对比模型 B（可选）<select id="studioCompare"></select></label>
+          <small id="studioCompareNote" hidden></small>
+          <button id="studioRestore" type="button" hidden>恢复跟随</button>
+        </div>
+      </details>
+      <details id="studioVoice" class="studio-options" name="studio-options" hidden>
+        <summary>声音微调 · <span id="studioVoicePlan"></span></summary>
+        <div class="tools">
+          <label id="studioJudgeLabel">情绪判断模型<select id="studioJudge"></select></label>
+          <label class="tune">语速<input type="range" id="studioSpeed" min="0.5" max="2" step="0.01" aria-label="语速"><output for="studioSpeed" id="speedValue"></output></label>
+          <label class="tune">音调<input type="range" id="studioPitch" min="-12" max="12" step="1" aria-label="音调"><output for="studioPitch" id="pitchValue"></output></label>
+          <button id="studioVoiceReset" type="button" hidden>恢复跟随</button>
+        </div>
+      </details>
+      <label>要朗读的回复
+        <textarea id="studioText" rows="3" maxlength="300" placeholder="输入台词，例如「嘿嘿，最后一块蛋糕归我啦！」" autocomplete="off"></textarea>
+      </label>
+      <div id="samples" aria-label="试用台词">
+        <button type="button" value="嘿嘿，最后一块蛋糕归我啦！">得意</button>
+        <button type="button" value="我还以为，你会记得今天是什么日子。">失落</button>
+        <button type="button" value="都说了别点那个按钮啦！">埋怨</button>
+        <button type="button" value="等等，刚才门外是不是有人？">紧张</button>
+      </div>
+      <div id="studioContext" hidden>
+        <label>场景 <select id="studioScene"><option>私聊</option><option>群聊</option></select></label>
+        <label>模拟上文（可选，仅供判断语气）
+          <textarea id="studioMessage" rows="2" maxlength="300" autocomplete="off"></textarea>
+        </label>
+      </div>
+      <p id="studioPlan" class="note"></p>
+      <p class="cost"><strong>可能消耗额度</strong> · 预览可能调用翻译或判断模型，合成会将台词发送至所选 TTS。</p>
+      <div class="tools">
+        <button id="studioPrepare" type="button">预览台词与情绪</button>
+        <button id="studioSpeak" type="button" class="primary">生成试听</button>
+      </div>
+      <p id="studioStatus" role="status"></p>
+      <div id="studioTiming" hidden></div>
+      <div id="studioPlayer" hidden>
+        <div id="studioTracks" role="group" aria-label="切换试听版本" hidden></div>
+        <div class="tools track"><span id="studioSize"></span><a id="studioDownload" download><svg><use href="#download"/></svg> 下载试听语音</a></div>
+        <div id="waveform" hidden><canvas id="peaks" width="840" height="120" aria-hidden="true"></canvas>
+          <input type="range" id="seek" min="0" max="1000" value="0" aria-label="试听播放进度">
+        </div>
+        <audio id="studioAudio" controls preload="metadata"></audio>
+      </div>
+      <dl id="studioResult" hidden></dl>
+      <p class="note">关闭后清空试听内容，已下载的文件保留。已发出的模型请求可能继续计费。</p>
+    </div>
+  </dialog>
 </body>
 </html>

@@ -114,6 +114,108 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.session = AsyncMock(return_value=True)
         self.enterContext(patch.object(p, "SessionServiceManager", NS(should_process_tts_request=self.session)))
 
+    def tags_setup(self, model="speech-2.8-hd"):
+        self.config.update(emotion_prompt_enable=True, strip_tags_in_text=False, minimax_emotion=False)
+        self.ctx.get_config = Mock(return_value={"provider_settings": {"streaming_response": False}})
+        self.provider.meta = lambda: NS(type="minimax_tts_api")
+        self.provider.model_name = model
+
+    async def test_tag_prompt_is_independent_and_cleaned_in_caption(self):
+        self.tags_setup()
+        self.config.update(keep_text=True, minimax_emotion_judge=False)
+        for model in ("speech-2.8-hd", "speech-2.8-turbo"):
+            self.provider.model_name = model
+            event = Event(reply="好啦(clear-throat)交给我吧<#0.5#>放心")
+            req = await self.process(event)
+            await self.g.inject_emotion_prompt(event, req)
+            self.assertEqual(req.system_prompt.count("(clear-throat)"), 1)
+            self.assertNotIn("(yawns)", req.system_prompt)
+            self.assertEqual(event.result.chain[0].text, "好啦交给我吧放心")
+            self.provider.get_audio.assert_awaited_with("好啦(clear-throat)交给我吧<#0.5#>放心")
+        self.ctx.decision.choose.assert_not_awaited()
+        self.ctx.llm_generate.assert_not_awaited()
+        self.assertFalse(self.config["strip_tags_in_text"])
+
+    async def test_tags_with_translation_and_judge_do_not_add_requests(self):
+        self.tags_setup()
+        self.config.update(anchor_language="英语", anchor_provider="mock", minimax_emotion=True,
+                           minimax_emotion_judge=True, minimax_emotion_judge_first=True, minimax_emotion_auto=[])
+        self.provider.lang_boost = "auto"
+        self.ctx.llm_generate.return_value = NS(completion_text="Got it!")
+        self.ctx.decision.choose.return_value = NS(choice="happy", probability=.99)
+        self.g._synth.minimax_direct = AsyncMock(return_value=str(self.audio))
+        req = await self.process(Event(reply="(chuckle)知道啦"))
+        self.assertIn("(chuckle)", req.system_prompt)
+        self.ctx.llm_generate.assert_awaited_once()
+        self.ctx.decision.choose.assert_awaited_once()
+        self.g._synth.minimax_direct.assert_awaited_once()
+        self.assertEqual(self.g._synth.minimax_direct.await_args.args[1:3], ("(chuckle)Got it!", "happy"))
+
+    async def test_tag_prompt_skip_conditions_and_override(self):
+        self.tags_setup()
+        async def prompt(event):
+            req = NS(system_prompt="system")
+            await self.g.inject_emotion_prompt(event, req)
+            return req.system_prompt
+        self.config.update(emotion_prompt_enable=False)
+        self.assertEqual(await prompt(Event()), "system")
+        self.config.update(emotion_prompt_enable=True)
+        for text in ("只回文字", "请原样朗读这句话"):
+            self.assertEqual(await prompt(Event(text)), "system")
+        self.config["skip_platforms"] = ["test"]
+        self.assertEqual(await prompt(Event()), "system")
+        self.config["skip_platforms"] = []
+        self.session.return_value = False
+        self.assertEqual(await prompt(Event()), "system")
+        self.session.return_value = True
+        for k, v in (("enable_streaming", True), ("action_type", "live")):
+            event = Event()
+            event.set_extra(k, v)
+            self.assertEqual(await prompt(event), "system")
+        self.ctx.get_config.return_value["provider_settings"]["streaming_response"] = True
+        self.assertEqual(await prompt(Event()), "system")
+        self.ctx.get_using_tts_provider_async.assert_not_awaited()
+        event = Event()
+        event.set_extra("enable_streaming", False)
+        self.assertIn("(chuckle)", await prompt(event))
+        self.ctx.get_using_tts_provider_async.return_value = None
+        self.assertEqual(await prompt(event), "system")
+
+    async def test_tag_prompt_only_on_compatible_minimax_and_provider_change(self):
+        self.tags_setup()
+        for kind, model in (("other", "speech-2.8-hd"), ("minimax_tts_api", "speech-2.6-hd"),
+                            ("minimax_tts_api", ""), ("minimax_tts_api", "speech-2.8-unknown")):
+            self.provider.meta = lambda: NS(type=kind)
+            self.provider.model_name = model
+            req = await self.process(Event(reply="(chuckle)好的"))
+            self.assertEqual(req.system_prompt, "system")
+            self.provider.get_audio.assert_awaited_with("好的")
+        self.tags_setup()
+        other = NS(meta=lambda: NS(type="other"), get_audio=AsyncMock(return_value=str(self.audio)))
+        self.ctx.get_using_tts_provider_async.side_effect = [self.provider, other]
+        req = await self.process(Event(reply="(sighs)好吧"))
+        self.assertIn("(sighs)", req.system_prompt)
+        other.get_audio.assert_awaited_with("好吧")
+
+    async def test_legacy_tag_prompt_and_text_fallback(self):
+        self.tags_setup()
+        self.config.update(emotion_prompt=p.tts_config._LEGACY_EMOTION_PROMPT, trigger_probability=0)
+        self.assertNotIn("(yawns)", self.g._settings().emo_prompt)
+        event = Event(reply="(laughs)好呀")
+        self.assertEqual((await self.process(event)).system_prompt, "system")
+        self.assertEqual(event.result.chain[0].text, "好呀")
+        self.ctx.get_using_tts_provider_async.assert_not_awaited()
+        self.config.update(emotion_prompt="old custom prompt", on_demand_use_decision=False)
+        self.provider.get_audio.side_effect = TimeoutError()
+        event = Event("发条语音", reply="(laughs)好呀")
+        self.assertIn("old custom prompt", (await self.process(event)).system_prompt)
+        self.assertEqual(event.result.chain[0].text, "好呀")
+        self.provider.get_audio.assert_awaited_once()
+        self.config["emotion_prompt_enable"] = False
+        event = Event(reply="(laughs)好呀")
+        await self.process(event)
+        self.assertEqual(event.result.chain[0].text, "(laughs)好呀")
+
     async def test_effective_session_config(self):
         self.ctx.get_config = Mock(return_value={"provider_tts_settings": {"enable": False}})
         with patch.object(p, "SessionServiceManager", None):
@@ -127,11 +229,146 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
     async def process(self, event):
         req = NS(prompt=event.message_str, system_prompt="system")
         await self.g.detect_on_demand(event, req)
+        await self.g.inject_emotion_prompt(event, req)
         await self.g.gate_tts(event)
         if event.result:
             await event.send(event.result)
         await self.g.remember_sent_voice(event)
         return req
+
+    @staticmethod
+    def group_event(text, *parts):
+        e = Event(text)
+        e.unified_msg_origin = "test:GroupMessage:456"
+        e.is_private_chat = lambda: False
+        e.get_group_id = lambda: "456"
+        e.get_self_id = lambda: "101"
+        e.message_obj = NS(message=[*parts, Comp.Plain(text=text)])
+        return e
+
+    async def test_group_d0_runs_before_local_and_model_routes(self):
+        self.config.update(trigger_probability=0, on_demand_group_names=["乱", "Ran"])
+        other = Comp.At(qq=202)
+        for enabled, verify in ((False, False), (True, False), (True, True)):
+            self.config.update(on_demand_use_decision=enabled, on_demand_verify_regex=verify)
+            for text in ("发条语音", "开口哄哄我", "Randy，发条语音"):
+                e = self.group_event(text, other, Comp.Reply(id=55, sender_id=303))
+                req = await self.process(e)
+                self.assertFalse(self.g._on_demand_flag(e))
+                self.assertEqual(req.system_prompt, "system")
+        self.ctx.decision.yes_no.assert_not_awaited()
+        self.provider.get_audio.assert_not_awaited()
+        self.config["trigger_probability"] = 1
+        await self.process(self.group_event("发条语音", other))
+        self.provider.get_audio.assert_awaited_once()
+        await self.process(self.group_event("不要发语音", other))
+        self.provider.get_audio.assert_awaited_once()
+
+    async def test_group_decision_payload_uses_roles_without_ids_or_quote(self):
+        self.config.update(on_demand_verify_regex=True, trigger_probability=0,
+                           on_demand_decision_threshold=.73, on_demand_decision_provider="custom",
+                           on_demand_group_names=["乱", "Ran"])
+        quote = Comp.Reply(id=789, sender_id="303", chain=[Comp.At(qq=101), Comp.Plain(text="引用秘密")])
+        e = self.group_event("@组员(202) 请ＲＡＮ发条语音", Comp.At(qq="202", name="组员"), quote)
+        original = e.message_str
+        reqs = [NS(prompt=original, system_prompt="") for _ in range(3)]
+        await asyncio.gather(*(self.g.detect_on_demand(e, req) for req in reqs))
+        ask = self.ctx.decision.yes_no
+        ask.assert_awaited_once()
+        args = ask.await_args
+        self.assertEqual(args.kwargs["threshold"], .73)
+        self.assertEqual(args.kwargs["provider_id"], "custom")
+        self.assertEqual(args.kwargs["state"], {
+            "user_message": "请ＲＡＮ发条语音", "scene": "群聊", "assistant_nickname": "乱",
+            "assistant_aliases": "Ran", "mention_target": "其他群成员", "reply_target": "其他群成员",
+        })
+        self.assertIn("你是群里的助手「乱」，别名 Ran。", args.args[0])
+        self.assertIn("分工时逐句匹配人名与动作", args.args[0])
+        self.assertEqual(e.message_str, original)
+        self.assertFalse(self.g._on_demand_flag(e))
+        self.assertTrue(all(not r.system_prompt for r in reqs))
+
+    async def test_group_without_review_uses_local_rules_and_respects_session(self):
+        self.config.update(trigger_probability=0, on_demand_group_names=["小白", "Bai"],
+                           on_demand_patterns=["来个报幕"], on_demand_verify_regex=False)
+        other = Comp.At(qq="202")
+        e = self.group_event("Bai 来个报幕", other)
+        await self.process(e)
+        self.assertTrue(self.g._on_demand_flag(e))
+        self.config.update(on_demand_verify_regex=True)
+        self.session.return_value = False
+        await self.process(self.group_event("Bai 来个报幕", other))
+        self.ctx.decision.yes_no.assert_not_awaited()
+        self.provider.get_audio.assert_awaited_once()
+
+    async def test_group_conflicts_and_unknown_targets_are_not_vetoed(self):
+        self.config.update(on_demand_verify_regex=True, trigger_probability=0)
+        other, bot = Comp.At(qq="202"), Comp.At(qq=101)
+        for parts, mention, reply in (
+            ([other, bot], "助手及其他群成员", "无"),
+            ([other, Comp.AtAll()], "全体成员", "无"),
+            ([Comp.At(qq="all")], "全体成员", "无"),
+            ([other, Comp.At(qq=0)], "未知", "无"),
+            ([other, Comp.Reply(id=71)], "其他群成员", "未知"),
+            ([other, Comp.Reply(id=72, sender_id=101)], "其他群成员", "助手"),
+            ([bot, Comp.Reply(id=73, sender_id="202")], "助手", "其他群成员"),
+            ([], "无", "无"),
+        ):
+            with self.subTest(mention=mention, reply=reply):
+                e = self.group_event("发条语音", *parts)
+                await self.process(e)
+                state = self.ctx.decision.yes_no.await_args.kwargs["state"]
+                self.assertEqual((state["mention_target"], state["reply_target"]), (mention, reply))
+                self.ctx.decision.yes_no.reset_mock()
+        e = self.group_event("发条语音", other)
+        e.get_self_id = lambda: ""
+        await self.process(e)
+        self.assertEqual(self.ctx.decision.yes_no.await_args.kwargs["state"]["mention_target"], "未知")
+
+    async def test_group_quote_is_material_and_only_top_level_mentions_count(self):
+        self.config.update(on_demand_verify_regex=True, trigger_probability=0)
+        self.ctx.decision.yes_no.return_value = True
+        quote = Comp.Reply(id=7, sender_id=202, chain=[Comp.At(qq=101), Comp.Plain(text="门口见")])
+        req = await self.process(self.group_event("读一下刚才那句", Comp.At(qq=202), quote))
+        self.ctx.decision.yes_no.assert_not_awaited()
+        self.assertNotIn("门口见", req.prompt)
+        req = await self.process(self.group_event("读一下刚才那句", quote))
+        self.assertIn("门口见", req.prompt)
+        self.provider.get_audio.assert_awaited_once()
+        state = self.ctx.decision.yes_no.await_args.kwargs["state"]
+        self.assertEqual(state["mention_target"], "无")
+        self.assertNotIn("门口见", str(state))
+
+    async def test_group_aliases_follow_config_wake_prefix_and_fallback(self):
+        self.config.update(on_demand_verify_regex=True, trigger_probability=0,
+                           on_demand_group_names=["小白", "Bai"])
+        self.ctx.decision.yes_no.side_effect = asyncio.TimeoutError
+        other = Comp.At(qq="202")
+        for text in ("发条语音", "请bAi发条语音", "小白发条语音", "机器人发条语音"):
+            e = self.group_event(text, other)
+            if text == "发条语音":
+                e.set_extra("_consumed_wake_prefix", "小白")
+            await self.process(e)
+            self.assertTrue(self.g._on_demand_flag(e))
+        self.config["on_demand_group_names"][1] = "Snow"
+        e = self.group_event("请Bai发条语音", other)
+        await self.process(e)
+        self.assertFalse(self.g._on_demand_flag(e))
+        e = self.group_event("Snow，开口哄哄我", other)
+        await self.process(e)
+        self.assertFalse(self.g._on_demand_flag(e))
+        self.assertEqual(self.ctx.decision.yes_no.await_count, 5)
+        self.assertEqual(self.provider.get_audio.await_count, 4)
+
+    async def test_private_chat_keeps_original_question_and_state(self):
+        self.config.update(on_demand_verify_regex=True, on_demand_group_names=["小白", "Bai"])
+        e = self.group_event("发条语音", Comp.At(qq=202))
+        e.is_private_chat = lambda: True
+        await self.process(e)
+        self.ctx.decision.yes_no.assert_awaited_once_with(
+            p.voice_intent.QUESTION, state={"user_message": "发条语音"},
+            threshold=.6, provider_id=None, default=None,
+        )
 
     async def agent_event(self, mode, parts, *, user="帮我查一下", final=None, broken=False):
         self.config.update(agent_speech_mode=mode)
@@ -278,6 +515,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.config.update(trigger_probability=0, max_chars=1)
         for message in ["你好", "TTS 是什么", "帮我读一下代码"]:
             await self.process(Event(message))
+        self.ctx.decision.yes_no.return_value = True
         await self.process(Event("发条语音", "字" * 201))
         await self.process(Event("发条语音", "可以"))
         self.provider.get_audio.assert_awaited_once_with("可以")
@@ -299,8 +537,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
     async def test_custom_patterns_and_exclusions(self):
         self.config.update(on_demand_patterns=["来一首"], on_demand_exclude=["静默"],
                            trigger_probability=0)
+        self.ctx.decision.yes_no.return_value = True
         await self.process(Event("静默来一首"))
         await self.process(Event("来一首"))
+        self.ctx.decision.yes_no.assert_awaited_once()
         self.provider.get_audio.assert_awaited_once()
 
     async def test_platform_and_filters(self):
@@ -365,7 +605,55 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.process(first)
         self.assertEqual([r.text for r in self.g.memory.recent(chat, 3, 60)], ["第二条", "第一条"])
 
+    async def test_translation_whitelist_scopes_real_requests(self):
+        self.config.update(anchor_language="德语", anchor_provider="mock", trigger_probability=1,
+                           anchor_whitelist=["123", "私聊：42", "群聊:room-1"])
+        self.ctx.llm_generate.return_value = NS(completion_text="Grüße!")
+        for group, sender, private, expected in (
+            ("123", "7", False, True), ("room-1", "7", False, True),
+            ("1234", "42", False, False), ("42", "7", False, False),
+            ("", "42", True, True), ("", "123", True, False),
+            ("", "42", False, False), ("", "", True, False),
+        ):
+            for message in ("你好", "请发语音"):
+                with self.subTest(group=group, sender=sender, message=message):
+                    event = Event(message, "早上好")
+                    event.get_group_id = lambda: group
+                    event.get_sender_id = lambda: sender
+                    event.is_private_chat = lambda: private
+                    event.unified_msg_origin = f"test:GroupMessage:{group}_{sender}"
+                    self.provider.get_audio.reset_mock()
+                    self.ctx.llm_generate.reset_mock()
+                    await self.process(event)
+                    self.provider.get_audio.assert_awaited_once_with("Grüße!" if expected else "早上好")
+                    self.assertEqual(self.ctx.llm_generate.await_count, int(expected))
+        self.assertEqual(self.g._settings().anchor_language, "德语")
+
+    async def test_whitelist_unmatched_preserves_minimax_voice_and_judge(self):
+        self.provider.meta = lambda: NS(type="minimax_tts_api")
+        self.provider.lang_boost = "auto"
+        self.g._synth.minimax_direct = AsyncMock(return_value=str(self.audio))
+        self.ctx.decision.choose.return_value = NS(choice="happy", probability=.99)
+        self.config.update(anchor_language="韩语", anchor_provider="mock", minimax_emotion_judge=True,
+                           minimax_emotion_auto=[], minimax_emotion_judge_first=True)
+        for rows in (["123"], ["无效"], [" "], "123", None):
+            self.config["anchor_whitelist"] = rows
+            await self.process(Event(reply="你好"))
+            provider, text, emotion, _ = self.g._synth.minimax_direct.await_args.args
+            self.assertEqual((provider.lang_boost, text, emotion), ("auto", "你好", "happy"))
+            self.g._synth.minimax_direct.reset_mock()
+        self.ctx.llm_generate.assert_not_awaited()
+        self.config.pop("anchor_whitelist")
+        for lang, output, boost in (("德语", "Guten Tag!", "German"), ("韩语", "안녕하세요!", "Korean")):
+            self.config["anchor_language"] = lang
+            self.ctx.llm_generate.return_value = NS(completion_text=output)
+            await self.process(Event(reply="你好"))
+            provider, text, _, _ = self.g._synth.minimax_direct.await_args.args
+            self.assertEqual((provider.lang_boost, text), (boost, output))
+            self.assertEqual(self.provider.lang_boost, "auto")
+
     async def test_minimax_language_is_local(self):
+        self.config.update(minimax_emotion_judge=False)
         self.provider.meta = lambda: NS(type="minimax_tts_api")
         self.provider.lang_boost = "auto"
         self.config.update(anchor_language="英语", anchor_provider="mock")
@@ -377,7 +665,322 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.lang_boost, "auto")
         self.provider.get_audio.assert_not_awaited()
 
-    async def _setup_minimax_loopback(self):
+    def studio(self, kind="minimax_tts_api"):
+        self.provider.meta = lambda: NS(id="voice", type=kind)
+        self.ctx.get_all_tts_providers = lambda: [self.provider]
+        return p.voice_preview.Studio(self.ctx, self.g._prepare_voice, self.g._synth)
+
+    async def test_full_simulation_text_gates_match_chat(self):
+        studio = self.studio()
+        self.config.update(trigger_probability=1, skip_if_at=True, skip_if_code=True, filter_url=True,
+                           url_action="send_text", min_chars=3, max_chars=6, on_demand_max_chars=9)
+        cfg = self.g._settings()
+        for raw in ("**今天**很开心。", "@123456 你好呀", "你好呀 https://example.org", "你好",
+                    "一二三四五六七", "一二三四五六七八九十", "代码" + chr(96)*3 + "test",
+                    chr(96) + "[sad]" + chr(96) + "示例", "……"):
+            for force in (True, False):
+                expected = self.g._decide([Comp.Plain(text=raw)], cfg, force)
+                result = await studio.simulate(self.provider, raw, "读一下", "私聊", cfg, force)
+                self.assertEqual("preview" in result, expected is not None, (raw, force, result))
+        self.provider.get_audio.assert_not_awaited()
+        self.ctx.llm_generate.assert_not_awaited()
+        self.assertFalse(self.g.memory.dirty)
+
+    async def test_full_simulation_probability_translation_emotion_no_synthesis(self):
+        studio = self.studio()
+        self.config.update(trigger_probability=0, anchor_language="英语", anchor_provider="chat",
+                           minimax_emotion_judge=True, minimax_emotion_context=True, custom_filter_patterns=["隐藏"])
+        self.ctx.decision.choose.return_value = NS(choice="auto", probability=.9)
+        self.ctx.llm_generate.return_value = NS(completion_text="Good morning!")
+        args = (self.provider, "隐藏**早上**好！", "请念出来", "群聊", self.g._settings())
+        self.assertIn("0%", (await studio.simulate(*args, False))["stop"])
+        self.ctx.llm_generate.assert_not_awaited()
+        self.ctx.decision.choose.assert_not_awaited()
+        preview = (await studio.simulate(*args, True))["preview"]
+        self.assertEqual((preview["length"], preview["clean"]), (4, "早上好！"))
+        self.assertEqual((preview["spoken"], preview["emotion"]), ("Good morning!", "auto"))
+        self.ctx.llm_generate.assert_awaited_once()
+        self.ctx.decision.choose.assert_awaited_once()
+        self.assertEqual(self.ctx.decision.choose.await_args.kwargs["state"]["scene"], "群聊")
+        self.provider.get_audio.assert_not_awaited()
+        self.assertFalse(self.g.memory.dirty)
+
+    async def test_studio_emotion_sources_and_manual_isolation(self):
+        studio = self.studio()
+        self.provider.model_name = "speech-2.8-hd"
+        self.assertNotIn("whisper", studio.describe()[0]["emotions"])
+        cfg = dict(self.config, minimax_emotion=True, minimax_emotion_judge=False,
+                   minimax_emotion_keywords=["happy|开心"], minimax_emotion_auto=[])
+        original = json.dumps(cfg)
+        request = dict(action="prepare", tts="voice", scene="私聊", message="")
+        for text, mode, source, actual in (
+            ("[sad]开心", "config", "marker", "sad"),
+            ("好开心", "config", "keyword", "happy"),
+            ("普通一句", "config", "provider", ""),
+            ("[sad]开心", "auto", "manual", "auto"),
+            ("[happy]开心", "angry", "manual", "angry"),
+        ):
+            data = await studio.run(dict(request, text=text, mode=mode), cfg)
+            self.assertEqual((data["trace"]["source"], data["emotion"]), (source, actual))
+            self.assertNotIn("[", data["clean"])
+            self.assertNotIn("confidence", data["trace"])
+            self.assertEqual(set(data["trace"]["timings_ms"]), {"cleanup", "prepare"})
+        self.assertEqual(original, json.dumps(cfg))
+        mapped = await studio.run(dict(request, text="[whisper]悄悄说"), cfg)
+        self.assertEqual((mapped["trace"]["choice"], mapped["emotion"]), ("whisper", "calm"))
+        disabled = dict(cfg, minimax_emotion=False, minimax_emotion_judge=True)
+        self.assertEqual((await studio.run(dict(request, text="你好", mode="happy"), disabled))["emotion"], "happy")
+        self.provider.voice_setting = {"emotion": "sad", "voice_id": "hidden-id"}
+        default = await studio.run(dict(request, text="你好"), disabled)
+        self.assertEqual(default["trace"]["provider_emotion"], "sad")
+        self.assertNotIn("hidden-id", str(default))
+        for mode in ("bad", "whisper", 1):
+            self.assertIn("error", await studio.run(dict(request, text="你好", mode=mode), cfg))
+        other = self.studio("other")
+        for mode in ("happy", "compare", "auto"):
+            self.assertIn("error", await other.run(dict(request, text="你好", mode=mode), cfg))
+        self.ctx.decision.choose.assert_not_awaited()
+        self.provider.get_audio.assert_not_awaited()
+
+    async def test_compare_shares_translation_and_reports_actual_choice(self):
+        studio = self.studio()
+        self.provider.model_name = "speech-2.8-hd"
+        cfg = dict(self.config, minimax_emotion=False, minimax_emotion_judge=False,
+                   minimax_emotion_context=True, minimax_emotion_auto=[], anchor_provider="mock",
+                   anchor_language="英语", disgusted_min_probability=.85)
+        original = json.dumps(cfg)
+        self.ctx.llm_generate.return_value = NS(completion_text="Hi there!")
+        request = dict(action="prepare", tts="voice", text="[angry]你好呀！", scene="群聊",
+                       message="来啦", mode="compare")
+        for choice, score, applied in (("happy", .8, "happy"), ("disgusted", .71, "auto"),
+                                       ("angry", .88, "angry"), ("auto", .9, "auto")):
+            self.ctx.decision.choose.return_value = NS(choice=choice, probability=score, confidence=.61)
+            data = await studio.run(request, cfg)
+            trace = data["trace"]
+            self.assertEqual(data["clean"], "你好呀！")
+            self.assertEqual((data["emotion"], data["spoken"]), (applied, "Hi there!"))
+            self.assertEqual((trace["source"], trace["choice"]), ("judge", choice))
+            self.assertEqual((trace["probability"], trace["confidence"]), (score, .61))
+            self.assertEqual(trace.get("low_threshold"), .85 if choice == "disgusted" else None)
+            self.assertEqual(set(trace["timings_ms"]), {"cleanup", "prepare", "emotion", "translation"})
+            self.assertTrue(all(v >= 0 for v in trace["timings_ms"].values()))
+            self.assertEqual(self.ctx.decision.choose.await_args.kwargs["state"]["user_message"], "来啦")
+        self.assertEqual(self.ctx.decision.choose.await_count, 4)
+        self.assertEqual(self.ctx.llm_generate.await_count, 4)
+        self.provider.get_audio.assert_not_awaited()
+        self.assertEqual(json.dumps(cfg), original)
+
+    async def test_studio_diagnostics_failures_and_safe_fallback(self):
+        studio = self.studio()
+        cfg = dict(self.config, minimax_emotion=True, minimax_emotion_judge=True,
+                   minimax_emotion_judge_first=True)
+        request = dict(action="prepare", tts="voice", text="你好", scene="私聊", message="")
+        self.ctx.decision.choose.side_effect = asyncio.TimeoutError("private-key")
+        compare = await studio.run(dict(request, mode="compare"), cfg)
+        self.assertIn("判断超时", compare["error"])
+        fallback = await studio.run(request, cfg)
+        self.assertEqual(fallback["emotion"], "")
+        self.assertIn("判断超时", fallback["trace"]["judge_error"])
+        self.ctx.decision.choose.side_effect = None
+        self.ctx.decision.choose.return_value = NS(choice="happy", probability=.91, confidence=float("nan"))
+        info = (await studio.run(request, cfg))["trace"]
+        self.assertEqual(info["probability"], .91)
+        self.assertNotIn("confidence", info)
+        cfg.update(anchor_provider="test", anchor_language="英语")
+        self.ctx.llm_generate.side_effect = asyncio.TimeoutError("private-key")
+        failed = await studio.run(request, cfg)
+        self.assertIn("超时", failed["error"])
+        self.assertIn("translation", failed["trace"]["timings_ms"])
+        self.ctx.llm_generate.side_effect = p.diagnostics.TranslationRejected("changed_markers")
+        self.assertIn("标记", (await studio.run(request, cfg))["error"])
+        self.ctx.llm_generate.side_effect = p.diagnostics.TranslationRejected("private-key")
+        rejected = await studio.run(request, cfg)
+        self.assertIn("翻译失败", rejected["error"])
+        self.g._synth.minimax_audio = AsyncMock(side_effect=asyncio.TimeoutError("private-key"))
+        speech = await studio.run(dict(action="speak", text="Hi", tts="voice", emotion="auto"), cfg)
+        self.assertIn("合成超时", speech["error"])
+        self.assertIn("synthesis", speech["trace"]["timings_ms"])
+        self.assertNotIn("private-key", str((failed, rejected, speech, compare, fallback)))
+
+    async def test_studio_preview_uses_context_translation_and_never_sends(self):
+        studio = self.studio()
+        cfg = dict(self.config, minimax_emotion_judge=True, minimax_emotion_judge_first=True,
+                   minimax_emotion_context=True, anchor_provider="test-chat", anchor_language="英语",
+                   custom_filter_patterns=["不读"])
+        self.ctx.decision.choose.return_value = NS(choice="auto", probability=.95)
+        self.ctx.llm_generate.return_value = NS(completion_text="What a lovely day!")
+        request = dict(action="prepare", tts="voice", text="不读**今天真好！**", scene="群聊", message="出太阳了")
+        result = await studio.run(request, cfg)
+        self.assertEqual(result["clean"], "今天真好！")
+        self.assertEqual(result["spoken"], "What a lovely day!")
+        self.assertEqual(result["emotion"], "auto")
+        self.assertTrue(result["judged"])
+        self.assertEqual(self.ctx.decision.choose.await_args.kwargs["state"], {
+            "text": "今天真好！", "scene": "群聊", "user_message": "出太阳了",
+        })
+        args = self.ctx.llm_generate.await_args.kwargs
+        self.assertEqual(args["chat_provider_id"], "test-chat")
+        self.assertEqual(args["contexts"], [])
+        self.assertNotIn("出太阳了", args["prompt"])
+        self.provider.get_audio.assert_not_awaited()
+        self.assertFalse(self.g.memory.dirty)
+        self.ctx.llm_generate.return_value = NS(completion_text="没有翻译")
+        self.assertIn("翻译失败", (await studio.run(request, cfg))["error"])
+
+    async def test_studio_default_chat_and_non_minimax(self):
+        studio = self.studio("other")
+        cfg = dict(self.config, minimax_emotion_judge=True, anchor_provider="", anchor_language="日语")
+        request = dict(action="prepare", tts="voice", text="[happy]你好", message="", scene="私聊")
+        self.ctx.get_using_provider_async = AsyncMock(return_value=NS(meta=lambda: NS(id="global")))
+        self.ctx.llm_generate.return_value = NS(completion_text="こんにちは")
+        result = await studio.run(request, cfg)
+        self.assertEqual(result["translator"], "global")
+        self.assertEqual(result["emotion"], "")
+        self.assertEqual(result["spoken"], "こんにちは")
+        self.ctx.decision.choose.assert_not_awaited()
+        self.provider.get_audio.assert_not_awaited()
+
+    async def test_studio_translation_pair_shares_judgement(self):
+        studio = self.studio()
+        cfg = dict(self.config, anchor_language="英语", anchor_provider="chat-a",
+                   minimax_emotion=True, minimax_emotion_context=True, minimax_emotion_judge=True,
+                   minimax_emotion_judge_first=True, minimax_emotion_judge_provider="judge-b")
+        self.ctx.decision.choose.return_value = NS(choice="happy", probability=.94)
+        self.ctx.llm_generate.side_effect = [NS(completion_text="Great!"), NS(completion_text="Cool!")]
+        request = dict(action="prepare", tts="voice", mode="config", text="**好耶！**",
+                       scene="群聊", message="过关了")
+        a = await studio.run(request, cfg)
+        b = await studio.run(dict(request, tts="", message=""), dict(cfg, anchor_provider="chat-b"))
+        self.assertEqual((a["spoken"], a["emotion"], b["spoken"]), ("Great!", "happy", "Cool!"))
+        self.assertEqual(a["clean"], b["clean"])
+        self.assertFalse(b["judged"])
+        self.ctx.decision.choose.assert_awaited_once()
+        self.assertEqual(self.ctx.decision.choose.await_args.kwargs["provider_id"], "judge-b")
+        self.assertEqual([call.kwargs["chat_provider_id"] for call in self.ctx.llm_generate.await_args_list],
+                         ["chat-a", "chat-b"])
+        self.assertNotIn("过关了", self.ctx.llm_generate.await_args.kwargs["prompt"])
+        self.provider.get_audio.assert_not_awaited()
+
+    async def test_studio_tuning_rejects_invalid_or_unrelated_options(self):
+        studio = self.studio()
+        self.g._synth.minimax_audio = AsyncMock()
+        request = dict(action="speak", tts="voice", text="hello", emotion="auto")
+        for tuning in (None, [], {"speed": True}, {"pitch": False}, {"pitch": 1.5},
+                       {"speed": .49}, {"speed": 2.01}, {"speed": float("nan")},
+                       {"pitch": -13}, {"pitch": 13}, {"speed": "1.1"}, {"voice_id": "other"}):
+            with self.subTest(tuning=tuning):
+                self.assertIn("error", await studio.run(dict(request, tuning=tuning), self.config))
+        self.g._synth.minimax_audio.assert_not_awaited()
+        other = self.studio("other")
+        self.assertNotIn("speed", other.describe()[0])
+        self.assertIn("error", await other.run(dict(request, emotion="", tuning={"pitch": 0}), self.config))
+        self.provider.get_audio.assert_not_awaited()
+
+    async def test_studio_rejects_invalid_requests_and_serializes(self):
+        studio = self.studio()
+        request = dict(action="speak", tts="voice", text="hello", emotion="")
+        self.g._synth.minimax_audio = AsyncMock(return_value=b"RIFFxxxxWAVEdata")
+        for patch in ({"action": "other"}, {"text": " "}, {"text": True}, {"text": "x"*1201},
+                      {"tts": "unknown"}, {"emotion": "invalid"}, {"path": "test.wav"}):
+            self.assertIn("error", await studio.run({**request, **patch}, self.config))
+        async with studio.lock:
+            self.assertIn("error", await studio.run(request, self.config))
+        self.g._synth.minimax_audio.assert_not_awaited()
+        self.g._synth.minimax_audio.side_effect = ValueError("secret")
+        self.assertNotIn("secret", (await studio.run(request, self.config))["error"])
+        self.assertFalse(studio.lock.locked())
+
+    @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires AstrBot")
+    async def test_studio_removes_only_new_temp_audio(self):
+        studio = self.studio("other")
+        request = dict(action="speak", tts="voice", text="hello", emotion="")
+        temp = self.root / "temp"
+        temp.mkdir()
+        self.enterContext(patch("astrbot.core.utils.astrbot_path.get_astrbot_temp_path", return_value=temp))
+        old = temp / "cache.wav"
+        old.write_bytes(b"RIFFxxxxWAVEdata")
+        for path in (old, self.audio):
+            self.provider.get_audio.return_value = str(path)
+            self.assertIn("error", await studio.run(request, self.config))
+            self.assertTrue(path.exists())
+        new = temp / "preview.wav"
+        for data in (b"RIFFxxxxWAVEdata", b"invalid", b"", b"x"*(8*1024*1024+1)):
+            async def generate(text):
+                new.write_bytes(data)
+                return str(new)
+            self.provider.get_audio.side_effect = generate
+            result = await studio.run(request, self.config)
+            self.assertEqual("audio" in result, data.startswith(b"RIFF"))
+            self.assertFalse(new.exists())
+            self.assertTrue(old.exists())
+
+    @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires aiohttp and AstrBot")
+    async def test_studio_language_boost_ignores_chat_whitelist(self):
+        requests = await self._setup_minimax_loopback(b"RIFFxxxxWAVEdata")
+        studio = self.studio()
+        for lang, output, boost in (("德语", "Hallo!", "German"), ("韩语", "안녕!", "Korean")):
+            self.ctx.llm_generate.return_value = NS(completion_text=output)
+            cfg = dict(self.config, anchor_provider="mock", anchor_language=lang, anchor_whitelist=["123"])
+            line = await studio.run(dict(action="prepare", tts="voice", text="你好", mode="auto",
+                                         message="", scene="私聊"), cfg)
+            self.assertEqual(line["spoken"], output)
+            await studio.run(dict(action="speak", tts="voice", text=output, emotion="auto"), cfg)
+            self.assertEqual(requests[-1]["language_boost"], boost)
+            self.assertEqual(requests[-1]["text"], output)
+
+    @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires aiohttp and AstrBot")
+    async def test_studio_tuning_is_scoped_to_minimax_speak(self):
+        requests = await self._setup_minimax_loopback(b"RIFFxxxxWAVEdata")
+        studio = self.studio()
+        self.provider.voice_setting.update(speed=1.2, pitch=-2, vol=.9, emotion="sad")
+        original = self.provider.voice_setting.copy()
+        option = studio.describe()[0]
+        self.assertEqual((option["speed"], option["pitch"]), (1.2, -2))
+        self.assertFalse({"voice_id", "vol", "api_key"} & option.keys())
+        for tuning in ({"speed": .5, "pitch": 12}, {"speed": 2, "pitch": -12}, {"pitch": 0}, {}):
+            payload = dict(action="speak", tts="voice", text="Hello!", emotion="auto")
+            if tuning:
+                payload["tuning"] = tuning
+            result = await studio.run(payload, self.config)
+            self.assertEqual(result["format"], "wav")
+            settings = {**original, **tuning}
+            settings.pop("emotion")
+            self.assertEqual(requests[-1]["voice_setting"], settings)
+            self.assertEqual(self.provider.voice_setting, original)
+
+    @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires aiohttp and AstrBot")
+    async def test_studio_minimax_returns_memory_audio_without_mutation(self):
+        requests = await self._setup_minimax_loopback(b"RIFFxxxxWAVEdata")
+        studio = self.studio()
+        self.provider.voice_setting["emotion"] = "sad"
+        original = set(self.root.iterdir())
+        for emotion, actual in (("auto", None), ("", "sad"), ("happy", "happy"), ("whisper", "calm")):
+            result = await studio.run(dict(action="speak", tts="voice", text="hello", emotion=emotion),
+                                      dict(self.config, anchor_language="英语"))
+            self.assertEqual(result["format"], "wav")
+            self.assertIn("synthesis", result["trace"]["timings_ms"])
+            self.assertEqual(requests[-1]["voice_setting"].get("emotion"), actual)
+            self.assertEqual(requests[-1]["language_boost"], "English")
+            self.assertEqual(self.provider.voice_setting["emotion"], "sad")
+            self.assertEqual(set(self.root.iterdir()), original)
+        self.assertEqual(len(requests), 4)
+        self.provider.get_audio.assert_not_awaited()
+
+    @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires aiohttp and AstrBot")
+    async def test_minimax_status_is_sanitized_in_logs_and_preview(self):
+        await self._setup_minimax_loopback(status="private-payload\n123")
+        trace = {}
+        logger = Mock()
+        audio = await p.voice_synthesis.Synthesizer(logger).minimax_audio(
+            self.provider, "hello", "happy", 3, trace=trace
+        )
+        self.assertIsNone(audio)
+        self.assertIn("拒绝合成", trace["tts_error"])
+        self.assertNotIn("private-payload", str(trace))
+        logger.warning.assert_called_once()
+        self.assertNotIn("private-payload", str(logger.warning.call_args))
+
+    async def _setup_minimax_loopback(self, sample=None, *, status=0):
         from aiohttp import web
 
         requests = []
@@ -385,8 +988,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         async def tts(request):
             body = await request.json()
             requests.append(body)
-            audio = body["text"].encode().hex()
-            return web.json_response({"base_resp": {"status_code": 0}, "data": {"audio": audio}})
+            audio = (sample or body["text"].encode()).hex()
+            return web.json_response({"base_resp": {"status_code": status}, "data": {"audio": audio}})
 
         app = web.Application()
         app.router.add_post("/speak", tts)
@@ -406,6 +1009,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(os.getenv("REAL_ASTRBOT"), "requires aiohttp and AstrBot")
     async def test_minimax_loopback_isolates_concurrent_files(self):
+        self.config.update(minimax_emotion_judge_first=False)
         requests = await self._setup_minimax_loopback()
         # 即使在同一毫秒且旧的随机后缀相同，也不能复用尚在等待发送的文件。
         with (
@@ -472,6 +1076,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p.emotion_rules.strip_voice_tags(raw + "(sighs)"), raw)
 
     async def test_quote_and_history_stay_out_of_system(self):
+        self.ctx.decision.yes_no.return_value = True
         e = Event("读一下")
         quoted = Comp.Reply(id="7", chain=[Comp.Plain(text="引用素材")])
         e.message_obj = NS(message=[quoted])
@@ -854,7 +1459,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.provider.get_audio.assert_not_awaited()
 
     async def test_shared_timeout(self):
-        self.config.update(tts_timeout=0.15)
+        self.config.update(tts_timeout=0.15, minimax_emotion_judge=False)
         self.provider.meta = lambda: NS(type="minimax_tts_api")
 
         async def slow(*args):
@@ -874,6 +1479,24 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.config.update(tts_timeout=0)
         await self.g.gate_tts(e)
         self.assertIsInstance(e.result.chain[0], Comp.Record)
+
+    async def test_repeated_initialize_and_shutdown_waits_for_panel_save(self):
+        await self.g.initialize()
+        maintenance = self.g._maintenance
+        await self.g.initialize()
+        self.assertIs(self.g._maintenance, maintenance)
+        finish = asyncio.Event()
+        saving = asyncio.create_task(finish.wait())
+        self.g._remove_view = Mock(return_value=saving)
+        shutdown = asyncio.create_task(self.g.terminate())
+        try:
+            await asyncio.sleep(0)
+            self.assertIsNone(self.g._remove_view)
+            self.assertFalse(shutdown.done())
+        finally:
+            finish.set()
+            await shutdown
+        self.assertTrue(maintenance.done())
 
     async def test_expiry_and_disk_cleanup(self):
         mem = self.g.memory
@@ -1000,8 +1623,24 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.decision.yes_no.assert_awaited_once()
         self.assertTrue(all("【本轮语音模式】" in r.system_prompt for r in reqs))
 
-    async def test_default_local_rules_and_privacy(self):
+    async def test_default_verification_and_minimax_judgment(self):
         self.config.update(trigger_probability=0)
+        self.provider.meta = lambda: NS(type="minimax_tts_api")
+        self.g._synth.minimax_direct = AsyncMock(return_value=str(self.audio))
+        self.ctx.decision.choose.return_value = NS(choice="sad", probability=.9)
+        await self.process(Event("发条语音", "我不开心"))
+        self.ctx.decision.yes_no.assert_awaited_once()
+        self.ctx.decision.choose.assert_not_awaited()
+        self.g._synth.minimax_direct.assert_not_awaited()
+        self.ctx.decision.yes_no.reset_mock()
+        self.ctx.decision.yes_no.return_value = True
+        await self.process(self.group_event("乱，出个声看看"))
+        self.ctx.decision.yes_no.assert_awaited_once()
+        self.ctx.decision.choose.assert_awaited_once()
+        self.assertEqual(self.g._synth.minimax_direct.await_args.args[2], "sad")
+
+    async def test_explicit_local_rules_and_privacy(self):
+        self.config.update(trigger_probability=0, on_demand_verify_regex=False)
         for text in ["发语音会扣多少额度？", "上次你发条语音就卡住了", "用语音回复的功能怎么关闭？"]:
             await self.process(Event(text))
         self.provider.get_audio.assert_not_awaited()
@@ -1011,6 +1650,12 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.config.update(minimax_emotion_context="false", on_demand_verify_regex="false")
         self.assertFalse(self.g._settings().emo_context)
         self.assertFalse(self.g._settings().od_verify_regex)
+
+    async def test_invalid_intent_answer_keeps_local_decision(self):
+        for answer, fallback in ((None, True), ("false", False), (False, True)):
+            self.ctx.decision.yes_no.return_value = answer
+            result = await self.g._ask_intent("发条语音", self.g._settings(), fallback)
+            self.assertEqual(result, answer if type(answer) is bool else fallback)
 
     async def test_verification_timeout_and_no_decision(self):
         self.config.update(on_demand_verify_regex=True, trigger_probability=0)
@@ -1055,6 +1700,10 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                     "Python >= 3.10", "2*3*4", "你好<#0.5#>呀"]:
             self.assertEqual(p._prepare(raw, cfg)[0], raw)
         self.assertEqual(p._prepare("## 这是**重点**，~~删去~~", cfg)[0], "这是重点，删去")
+        self.assertEqual(p._prepare("**今天**和**明天**都行", cfg)[0], "今天和明天都行")
+        self.assertEqual(p._prepare("2**3**4", cfg)[0], "2**3**4")
+        self.config["cleanup_markdown"] = False
+        self.assertEqual(p._prepare("**今天**很开心", self.g._settings())[0], "**今天**很开心")
         text = "看 [页面](https://site.com/Page_(v1)) 和 https://site.com/测试?x=1。"
         spoken, links, *_ = p._prepare(text, cfg)
         self.assertEqual(links, ["https://site.com/Page_(v1)", "https://site.com/测试?x=1"])
